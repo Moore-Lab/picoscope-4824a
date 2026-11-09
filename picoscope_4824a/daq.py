@@ -23,17 +23,26 @@ and they are what make this a separate mode rather than a setting:
 Dead time is honest and unavoidable: block mode captures, then transfers, then
 this writes and compresses, and only then does the next acquisition arm. The
 NI loop has the same gap. :meth:`DaqSession.state` reports it.
+
+The rig's other instruments can ride along in every file. A parent sets
+:attr:`DaqSession.extra_modules` to a callable returning
+``{module_name: {attr: value}}`` (the panel uses it for the optical chopper);
+each module lands beside ``PicoScope`` as ``beads/data/<module_name>``, and
+the usphere reader ignores it like any module it does not know::
+
+    daq.extra_modules = lambda: {"Chopper": chopper.snapshot()}
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from time import perf_counter
 from time import time as unix_time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 
@@ -55,6 +64,109 @@ FILES_MAX = 1_000_000
 #: Bins kept for the post-acquisition waveform preview. The file holds every
 #: sample; this is only what the page draws.
 PREVIEW_BINS = 4000
+
+_log = logging.getLogger(__name__)
+
+#: Names a metadata provider may not use. Written over, a file would lose its
+#: samples or the record of how they were taken, and every reader keys on them.
+RESERVED_MODULES = ("pos_data", usphere_h5.PICOSCOPE_MODULE)
+
+#: Where a provider's error is filed when no call this session has said what
+#: its modules are called (it has raised since the first call).
+PROVIDER_FALLBACK_MODULE = "MetadataProvider"
+
+#: Caps on one provider value. A runaway value (a whole log, a waveform) would
+#: otherwise be copied into every file of the run.
+EXTRA_STR_MAX = 4096
+EXTRA_LIST_MAX = 4096
+
+
+def _provider_error(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"[:EXTRA_STR_MAX].replace("\x00", "")
+
+
+def _h5_scalar(value):
+    """A provider's scalar as something h5py stores, or None to drop it.
+
+    Anything h5py has no type for would raise inside the file write and cost
+    the acquisition, so it is turned into a string here instead."""
+    if value is None:
+        return None
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        # Past int64 h5py makes an object array, which it cannot store.
+        return value if -2 ** 63 <= value < 2 ** 63 else str(value)
+    if isinstance(value, float):
+        return value
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    elif not isinstance(value, str):
+        value = str(value)
+    # h5py refuses a string with an embedded NUL.
+    return value.replace("\x00", "")[:EXTRA_STR_MAX]
+
+
+def _h5_list(values) -> list:
+    """A flat list of one HDF5 type. h5py cannot store a mixed list, so
+    numbers with gaps become floats (None -> NaN, keeping positions aligned)
+    and anything else becomes strings."""
+    items = [_h5_scalar(v) for v in list(values)[:EXTRA_LIST_MAX]]
+    if all(isinstance(v, bool) for v in items):
+        return items
+    if all(isinstance(v, int) and not isinstance(v, bool) for v in items):
+        return items
+    if all(v is None or isinstance(v, (int, float)) for v in items):
+        return [float("nan") if v is None else float(v) for v in items]
+    return ["" if v is None else str(v) for v in items]
+
+
+def _flatten(attrs: dict, prefix: str = "") -> dict:
+    """A module's attributes, flat and HDF5-safe: nested dicts as key_subkey,
+    None dropped. Always a new dict, so a provider that mutates the snapshot
+    it returned cannot rewrite the capture-start values afterwards."""
+    out: dict = {}
+    for key, value in attrs.items():
+        name = f"{prefix}{key}".replace("\x00", "")
+        if isinstance(value, np.ndarray):
+            value = value.tolist()
+        if isinstance(value, dict):
+            out.update(_flatten(value, f"{name}_"))
+            continue
+        if not name:
+            continue                     # h5py has no attribute without a name
+        if isinstance(value, (list, tuple)):
+            out[name] = _h5_list(value)
+        else:
+            value = _h5_scalar(value)
+            if value is not None:
+                out[name] = value
+    return out
+
+
+def _same(a, b) -> bool:
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(_same, a, b))
+    if isinstance(a, float) and isinstance(b, float) and a != a and b != b:
+        return True                      # NaN to NaN is no change
+    return type(a) is type(b) and a == b
+
+
+def _merge_extra(start: dict, end: dict) -> dict:
+    """The at-write values, plus ``<attr>_at_start`` for every attribute that
+    moved (or vanished) during the capture, so a change mid-record shows."""
+    out = {}
+    for name in list(end) + [n for n in start if n not in end]:
+        attrs = dict(end.get(name, {}))
+        for key, before in start.get(name, {}).items():
+            if key in attrs and _same(attrs[key], before):
+                continue
+            attrs.setdefault(f"{key}_at_start", before)
+        if attrs:
+            out[name] = attrs
+    return out
 
 
 def _as_channel(value) -> Channel:
@@ -329,6 +441,19 @@ class DaqSession(AcquisitionLoop):
         self._gap_s = 0.0
         #: label -> files in this run where that channel went over range
         self._overflow_files: dict = {}
+        #: Optional metadata provider, set by a parent after construction:
+        #: returns ``{module_name: {attr: value}}``, written into every file
+        #: as ``beads/data/<module_name>``. Called on the acquisition thread
+        #: just before each capture and again just before each file is
+        #: written; the file carries the at-write values plus
+        #: ``<attr>_at_start`` for any that changed during the record.
+        #: Its run time adds to the gap between records, so it must return a
+        #: cached snapshot and do no I/O. It can never cost an acquisition:
+        #: an exception becomes a ``provider_error`` attribute, odd values
+        #: are coerced, and the names in RESERVED_MODULES are refused.
+        self.extra_modules: Optional[Callable[[], dict]] = None
+        self._extra_names: list = []      # the provider's modules, last seen
+        self._extra_refused: set = set()  # (name, reason) logged this run
 
     # --- settings ---------------------------------------------------------
 
@@ -490,6 +615,7 @@ class DaqSession(AcquisitionLoop):
             self._bytes = 0
             self._gap_s = 0.0
             self._overflow_files = {label: 0 for label in plan.channels}
+            self._extra_refused = set()
             self._phase = "waiting" if cfg.trigger == "normal" else "acquiring"
             self._started_at = perf_counter()
             self._capture_started = None
@@ -647,6 +773,12 @@ class DaqSession(AcquisitionLoop):
                 self._pause(0.5)
                 continue
 
+            # Read once: the provider in force when the record began answers
+            # for both ends of it. Called outside the lock, which a provider
+            # that reads this session's state would otherwise deadlock on.
+            provider = self.extra_modules
+            extra_start = self._extra_snapshot(provider) if provider else None
+
             with self._lock:
                 self._phase = "waiting" if cfg.trigger == "normal" else "acquiring"
                 self._capture_started = perf_counter()
@@ -671,7 +803,7 @@ class DaqSession(AcquisitionLoop):
             with self._lock:
                 self._phase = "writing"
             try:
-                acq = self._write(cap, cfg, plan, index)
+                acq = self._write(cap, cfg, plan, index, provider, extra_start)
             except Exception as exc:
                 self._fail(exc)
                 self._pause(0.5)
@@ -697,7 +829,66 @@ class DaqSession(AcquisitionLoop):
 
     # --- writing and reduction -------------------------------------------
 
-    def _write(self, cap, cfg: DaqConfig, plan: DaqPlan, index: int) -> Acquisition:
+    def _extra_snapshot(self, provider) -> dict:
+        """One call of the metadata provider as ``{module: flat attrs}``.
+
+        Never raises: a provider that does is filed as ``provider_error`` on
+        the modules it last returned, so the file still says something."""
+        try:
+            raw = provider()
+            if not isinstance(raw, dict):
+                raise TypeError(f"the metadata provider returned "
+                                f"{type(raw).__name__}, not a dict of modules")
+            # A copy first: a provider handing back a dict that another
+            # thread updates would otherwise fail the walk part-way.
+            items = list(raw.items())
+        except Exception as exc:
+            msg = _provider_error(exc)
+            return {n: {"provider_error": msg}
+                    for n in (self._extra_names or [PROVIDER_FALLBACK_MODULE])}
+        out: dict = {}
+        for name, attrs in items:
+            try:
+                name = str(name)
+            except Exception:
+                continue                 # a key with no name cannot be filed
+            if name in RESERVED_MODULES:
+                reason = "is the scope's own dataset"
+            elif not name or name in (".", "..") or "/" in name or "\x00" in name:
+                reason = "is not a usable HDF5 dataset name"
+            else:
+                reason = None
+            if reason:
+                if (name, reason) not in self._extra_refused:
+                    self._extra_refused.add((name, reason))
+                    _log.warning("DAQ metadata module %r not written: the name "
+                                 "%s", name, reason)
+                continue
+            try:
+                if not isinstance(attrs, dict):
+                    raise TypeError(f"module {name!r} is a {type(attrs).__name__}, "
+                                    f"not a dict of attributes")
+                out[name] = _flatten(attrs)
+            except Exception as exc:
+                out[name] = {"provider_error": _provider_error(exc)}
+        self._extra_names = list(out)
+        return out
+
+    def _extra_for_file(self, provider, extra_start: Optional[dict]) -> dict:
+        """The provider's modules for the file about to be written. Never raises."""
+        if provider is None and not extra_start:
+            return {}
+        try:
+            end = self._extra_snapshot(provider) if provider else {}
+            return _merge_extra(extra_start or {}, end)
+        except Exception as exc:
+            _log.warning("DAQ metadata left out of this file: %s",
+                         _provider_error(exc))
+            return {}
+
+    def _write(self, cap, cfg: DaqConfig, plan: DaqPlan, index: int,
+               provider: Optional[Callable[[], dict]] = None,
+               extra_start: Optional[dict] = None) -> Acquisition:
         name = f"{cfg.basename}_{index}.h5"
         final = os.path.join(self._directory, name)
         # Write beside the final name and rename: a half-written file must
@@ -751,9 +942,24 @@ class DaqSession(AcquisitionLoop):
                 "channel_overflow": [over[c] for c in plan.channels],
             }
         }
-        usphere_h5.write_counts(partial, counts_by_ai, n_samples=plan.n_samples,
-                                fsamp=fsamp, voltage_min=plan.voltage_min,
-                                voltage_max=plan.voltage_max, module_data=module)
+        extras = self._extra_for_file(provider, extra_start)
+        module.update(extras)
+        try:
+            usphere_h5.write_counts(partial, counts_by_ai, n_samples=plan.n_samples,
+                                    fsamp=fsamp, voltage_min=plan.voltage_min,
+                                    voltage_max=plan.voltage_max, module_data=module)
+        except Exception as exc:
+            if not extras:
+                raise
+            # Something in the metadata h5py would not take: the record is
+            # worth more than it, so write again with only the reason.
+            msg = f"not written: {_provider_error(exc)}"
+            _log.warning("DAQ metadata %s", msg)
+            module = {usphere_h5.PICOSCOPE_MODULE: module[usphere_h5.PICOSCOPE_MODULE]}
+            module.update({n: {"provider_error": msg} for n in extras})
+            usphere_h5.write_counts(partial, counts_by_ai, n_samples=plan.n_samples,
+                                    fsamp=fsamp, voltage_min=plan.voltage_min,
+                                    voltage_max=plan.voltage_max, module_data=module)
         os.replace(partial, final)
 
         acq = Acquisition(

@@ -8,6 +8,24 @@ Newest entries first. Keep entries short and factual; convert relative dates to 
 
 ---
 
+## 2026-11-02 — DAQ files can carry another instrument's state
+
+For the Thorlabs MC2000B chopper (EXT REF IN from DG822 CH2, REF OUT on input E = `ai4`):
+`DaqSession.extra_modules`, an optional callable a parent sets after construction, returning
+`{module: {attr: value}}`. Each module is written into every file as `beads/data/<module>`
+beside `PicoScope`; the usphere reader ignores it. No command and no constructor argument
+(the 43-command pins stand).
+- Called on the acquisition thread just before each capture and just before each write. The
+  file has the at-write values plus `<attr>_at_start` for any that changed during the record.
+- It cannot cost an acquisition: an exception becomes `provider_error` on the modules it last
+  returned (`MetadataProvider` if it never succeeded); values are coerced to HDF5 scalars or
+  flat lists, None dropped, nested dicts flattened as `key_subkey`; `pos_data`/`PicoScope`
+  are refused with one logged warning per run; if h5py still refuses, the file is rewritten
+  with only the reason. Its run time adds to the gap, so it must return a cached snapshot.
+- No provider: the files are exactly as before. `tests/test_daq_metadata.py` (9 tests).
+
+---
+
 ## 2026-10-25 — Scope mode hardened: the audit's 41 defects fixed
 
 Asked for on 2026-10-24: "really make sure that the scope mode is solid". A seven-lens audit
