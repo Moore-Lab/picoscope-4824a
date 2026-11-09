@@ -140,6 +140,10 @@ def library_path() -> Optional[str]:
 
 #: The subset of PicoStatus.h we can meaningfully report on. Unknown codes are
 #: still surfaced, as hex — the driver has several hundred and most never occur.
+#: Checked against Pico's published constants (picosdk-python-wrappers'
+#: constants.py and picosdk-c-sharp-examples' PicoStatus.cs, which agree on
+#: every entry here; DEVICE_MEMORY_OVERFLOW is only in the C# file). A wrong
+#: name sends whoever reads the error after the wrong fault.
 PICO_STATUS_NAMES: dict[int, str] = {
     0x00000000: "PICO_OK",
     0x00000001: "PICO_MAX_UNITS_OPENED",
@@ -165,9 +169,9 @@ PICO_STATUS_NAMES: dict[int, str] = {
     0x00000015: "PICO_BLOCK_MODE_FAILED",
     0x00000016: "PICO_NULL_PARAMETER",
     0x00000018: "PICO_DATA_NOT_AVAILABLE",
-    0x00000019: "PICO_STRING_BUFFER_TOO_SMALL",
+    0x00000019: "PICO_STRING_BUFFER_TO_SMALL",       # sic, as Pico spell it
     0x0000001A: "PICO_ETS_NOT_SUPPORTED",
-    0x0000001B: "PICO_AUTO_TRIGGER_TIME_TOO_SHORT",
+    0x0000001B: "PICO_AUTO_TRIGGER_TIME_TO_SHORT",   # sic
     0x0000001C: "PICO_BUFFER_STALL",
     0x0000001D: "PICO_TOO_MANY_SAMPLES",
     0x0000001E: "PICO_TOO_MANY_SEGMENTS",
@@ -209,38 +213,52 @@ PICO_STATUS_NAMES: dict[int, str] = {
     0x00000045: "PICO_INVALID_COUPLING",
     0x00000046: "PICO_BUFFERS_NOT_SET",
     0x00000047: "PICO_RATIO_MODE_NOT_SUPPORTED",
-    0x0000004A: "PICO_INVALID_TRIGGER_PROPERTY",
-    0x0000004B: "PICO_INTERFACE_NOT_CONNECTED",
-    0x0000004E: "PICO_SIG_GEN_WAVEFORM_SETUP_FAILED",
-    0x0000004F: "PICO_FPGA_FAIL",
-    0x00000055: "PICO_ANALOG_BOARD",
-    0x0000005C: "PICO_INVALID_ANALOGUE_OFFSET",
-    0x0000005D: "PICO_PLL_LOCK_FAILED",
-    0x0000005E: "PICO_ANALOG_BOARD_PLL_FAIL",
-    0x00000101: "PICO_DEVICE_TIME_STAMP_RESET",
-    0x00000103: "PICO_WATCHDOGTIMER",
-    0x00000104: "PICO_IPP_NOT_FOUND",
-    0x00000105: "PICO_IPP_NO_FUNCTION",
-    0x00000106: "PICO_IPP_ERROR",
-    0x00000107: "PICO_SHADOW_CAL_NOT_AVAILABLE",
-    0x00000108: "PICO_DEVICE_MEMORY_OVERFLOW",
-    0x0000010E: "PICO_RESOURCE_ERROR",
-    0x0000011D: "PICO_POWER_SUPPLY_UNDERVOLTAGE",
-    0x0000011E: "PICO_USB3_0_DEVICE_NON_USB3_0_PORT",
+    0x00000049: "PICO_INVALID_TRIGGER_PROPERTY",
+    0x0000004A: "PICO_INTERFACE_NOT_CONNECTED",
+    0x0000004B: "PICO_RESISTANCE_AND_PROBE_NOT_ALLOWED",
+    0x0000004D: "PICO_SIGGEN_WAVEFORM_SETUP_FAILED",
+    0x0000004E: "PICO_FPGA_FAIL",
+    0x0000004F: "PICO_POWER_MANAGER",
+    0x00000050: "PICO_INVALID_ANALOGUE_OFFSET",
+    0x00000051: "PICO_PLL_LOCK_FAILED",
+    0x00000052: "PICO_ANALOG_BOARD",
+    0x0000005C: "PICO_I2C_NOT_RESPONDING",
+    0x0000005D: "PICO_NO_CAPTURES_AVAILABLE",
+    0x0000005E: "PICO_NOT_USED_IN_THIS_CAPTURE_MODE",
+    0x00000103: "PICO_GET_DATA_ACTIVE",
+    0x00000104: "PICO_IP_NETWORKED",
+    0x00000105: "PICO_INVALID_IP_ADDRESS",
+    0x00000106: "PICO_IPSOCKET_FAILED",
+    0x00000107: "PICO_IPSOCKET_TIMEDOUT",
+    0x00000108: "PICO_SETTINGS_FAILED",
+    0x0000010E: "PICO_INVALID_BANDWIDTH",
     0x00000119: "PICO_POWER_SUPPLY_CONNECTED",
     0x0000011A: "PICO_POWER_SUPPLY_NOT_CONNECTED",
-    0x00000282: "PICO_PROBE_FAULT",
-    0x00003000: "PICO_DEVICE_NOT_FUNCTIONING",
-    0x00003001: "PICO_INTERNAL_ERROR",
-    0x00003002: "PICO_UNKNOWN_DEVICE",
-    0x00003008: "PICO_TIMEOUT",
+    0x0000011C: "PICO_POWER_SUPPLY_UNDERVOLTAGE",
+    0x0000011D: "PICO_CAPTURING_DATA",
+    0x0000011E: "PICO_USB3_0_DEVICE_NON_USB3_0_PORT",
+    0x00000140: "PICO_RESOURCE_ERROR",
+    0x00000143: "PICO_TIMEOUT",
+    0x00000144: "PICO_DEVICE_NOT_FUNCTIONING",
+    0x00000145: "PICO_INTERNAL_ERROR",
+    0x0000014D: "PICO_PROBE_FAULT",
+    0x01000000: "PICO_DEVICE_TIME_STAMP_RESET",
+    0x10000000: "PICO_WATCHDOGTIMER",
+    0x10000001: "PICO_IPP_NOT_FOUND",
+    0x10000002: "PICO_IPP_NO_FUNCTION",
+    0x10000003: "PICO_IPP_ERROR",
+    0x10000004: "PICO_SHADOW_CAL_NOT_AVAILABLE",
+    0x10000008: "PICO_DEVICE_MEMORY_OVERFLOW",
 }
 
 PICO_OK = 0x00000000
+PICO_INVALID_ANALOGUE_OFFSET = 0x00000050
 PICO_POWER_SUPPLY_CONNECTED = 0x00000119
 PICO_POWER_SUPPLY_NOT_CONNECTED = 0x0000011A
 PICO_USB3_0_DEVICE_NON_USB3_0_PORT = 0x0000011E
-PICO_POWER_SUPPLY_UNDERVOLTAGE = 0x0000011D
+PICO_POWER_SUPPLY_UNDERVOLTAGE = 0x0000011C
+#: What capture_block raises when its own wall-clock timeout runs out.
+PICO_TIMEOUT = 0x00000143
 
 #: Statuses that :func:`ps4000aOpenUnit` returns alongside a **valid handle**.
 #: They are not failures; they mean "opened — now tell me how it is powered",
@@ -482,6 +500,10 @@ MIN_ADC = -32767
 #: the 2^n form quoted in some Pico docs applies to the 4444 only.
 TIMEBASE_NS_PER_STEP = 12.5
 
+#: The driver takes a timebase as a uint32, and ctypes silently wraps a larger
+#: one into a faster timebase. The slowest is 12.5 ns × 2^32, 53.7 s a sample.
+TIMEBASE_MAX = 0xFFFFFFFF
+
 #: Peak sample rate depends on how many channels are enabled: 80 MS/s with 1-4
 #: channels, 40 MS/s with 5-8. So timebase 0 is rejected once a fifth channel
 #: comes on, and timebase 1 (25 ns) becomes the floor. Always call
@@ -509,17 +531,25 @@ USB2_AGGREGATE_SAMPLES_PER_SEC = 21_000_000
 CHANNEL_COUNT = 8
 
 
-def adc_to_volts(counts, voltage_range: Range):
-    """Convert raw ADC counts to volts for *voltage_range*.
+def adc_to_volts(counts, voltage_range: Range, offset: float = 0.0):
+    """Convert raw ADC counts to input volts for *voltage_range*.
 
-    Works on a scalar or a numpy array: ``v = counts × range_volts / 32767``.
+    Works on a scalar or a numpy array:
+    ``v = counts × range_volts / 32767 − offset``. ps4000aSetChannel documents
+    that the ADC sees the input *plus* the channel's analogue offset, so the
+    offset is taken back out. That sign is the documentation's, not yet
+    measured on the rig: tools/rig_acceptance.py's offset test measures it.
     """
-    return counts * (voltage_range.volts / MAX_ADC)
+    volts = counts * (voltage_range.volts / MAX_ADC)
+    return volts - offset if offset else volts
 
 
-def volts_to_adc(volts: float, voltage_range: Range) -> int:
-    """Convert volts to ADC counts, clamped to the ADC's range."""
-    counts = int(round(volts * MAX_ADC / voltage_range.volts))
+def volts_to_adc(volts: float, voltage_range: Range, offset: float = 0.0) -> int:
+    """Convert input volts to ADC counts, clamped to the ADC's range.
+
+    The inverse of :func:`adc_to_volts`: the ADC sees *volts* + *offset*.
+    """
+    counts = int(round((volts + offset) * MAX_ADC / voltage_range.volts))
     return max(MIN_ADC, min(MAX_ADC, counts))
 
 
@@ -528,9 +558,50 @@ def timebase_to_interval_ns(timebase: int) -> float:
     return TIMEBASE_NS_PER_STEP * (timebase + 1)
 
 
+def check_timebase(timebase: int) -> None:
+    """Refuse a timebase the driver's uint32 cannot carry, before it wraps."""
+    if not 0 <= timebase <= TIMEBASE_MAX:
+        raise PicoError(0x0E, "ps4000aGetTimebase2",
+                        f"timebase={timebase} is past the slowest, "
+                        f"{TIMEBASE_MAX} "
+                        f"({timebase_to_interval_ns(TIMEBASE_MAX) * 1e-9:.1f} s "
+                        "per sample)")
+
+
 def interval_ns_to_timebase(interval_ns: float) -> int:
     """Nearest block-mode timebase for a requested interval (never negative)."""
     return max(0, int(round(interval_ns / TIMEBASE_NS_PER_STEP)) - 1)
+
+
+def max_sample_rate(n_channels: int) -> float:
+    """Peak block-mode rate with *n_channels* enabled, in samples/second."""
+    return float(MAX_RATE_1_TO_4_CHANNELS if n_channels <= 4
+                 else MAX_RATE_5_TO_8_CHANNELS)
+
+
+def max_block_samples(n_channels: int) -> int:
+    """Samples per channel the capture memory holds with *n_channels* on."""
+    return TOTAL_CAPTURE_SAMPLES // max(1, int(n_channels))
+
+
+def timebase_for_rate(sample_rate_hz: float, n_channels: int) -> tuple[int, float]:
+    """``find_timebase`` by arithmetic: the fastest timebase no faster than
+    *sample_rate_hz* that *n_channels* allow, and its exact interval.
+
+    For answers given from threads that must not call the driver while an
+    acquisition is inside it. A capture still lets the driver judge.
+    """
+    if not sample_rate_hz > 0:
+        raise ValueError("sample_rate_hz must be positive")
+    ideal_ns = 1e9 / sample_rate_hz
+    ceiling = max_sample_rate(n_channels)
+    tb = interval_ns_to_timebase(ideal_ns)
+    # The same tests as find_timebase: the exact interval, float64 slack only.
+    while (timebase_to_interval_ns(tb) < ideal_ns * (1.0 - 1e-12)
+           or 1e9 / timebase_to_interval_ns(tb) > ceiling):
+        tb += 1
+    check_timebase(tb)
+    return tb, timebase_to_interval_ns(tb)
 
 
 # --------------------------------------------------------------------------

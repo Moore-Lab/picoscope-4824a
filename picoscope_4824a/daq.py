@@ -28,6 +28,7 @@ NI loop has the same gap. :meth:`DaqSession.state` reports it.
 from __future__ import annotations
 
 import os
+import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from time import perf_counter
@@ -36,6 +37,7 @@ from typing import Any, Optional
 
 import numpy as np
 
+from . import ps4000a as ps
 from . import spectra, usphere_h5
 from .loop import AcquisitionLoop
 from .ps4000a import Channel, ThresholdDirection
@@ -86,7 +88,7 @@ def _safe_name(name: str) -> str:
 @dataclass
 class DaqConfig:
     """One run's settings — the fields usphere-DAQ's acquisition tab has, plus a trigger."""
-    n_bits: int = 20                      # samples per file = 2 ** n_bits
+    n_bits: int = 16                      # samples per file = 2 ** n_bits
     sample_rate: float = 10_000.0         # Hz, requested
     n_files: int = 1                      # 0 = until stopped
     basename: str = "run"
@@ -188,6 +190,8 @@ class DaqPlan:
     voltage_min: float
     voltage_max: float
     rails_note: Optional[str]
+    #: label -> analogue offset, volts; taken out of the file's counts
+    offsets: dict = field(default_factory=dict)
 
     @property
     def actual_rate_hz(self) -> float:
@@ -212,6 +216,7 @@ class DaqPlan:
             "duration_s": self.duration_s,
             "channels": list(self.channels),
             "ranges": dict(self.ranges),
+            "offsets": dict(self.offsets),
             "voltage_min": self.voltage_min,
             "voltage_max": self.voltage_max,
             "rails_note": self.rails_note,
@@ -238,12 +243,29 @@ class Acquisition:
     freqs: Optional[np.ndarray] = None
     nperseg: int = 0
     measurements: dict = field(default_factory=dict)
+    #: the session's acquisition counter, which unlike *index* never restarts:
+    #: a reader asking for "newer than the last one I saw" must not miss the
+    #: first files of a new run just because the last run had more
+    seq: int = 0
+    #: the session that numbered *seq*, which starts again in a new process
+    epoch: str = ""
+    #: label -> True if the driver flagged the channel over its range: the
+    #: record is clipped, and the file's rescaled counts no longer show it
+    overflow: dict = field(default_factory=dict)
+    #: label -> the range (volts) the record was taken on. The page shows the
+    #: last record until the next run's first file lands, under that run's plan.
+    ranges: dict = field(default_factory=dict)
+    #: label -> the analogue offset then, volts: already out of the volts, so
+    #: the ADC's window at the input was ±range less it (for the same reason)
+    offsets: dict = field(default_factory=dict)
 
     def to_dict(self, max_points: int = 1200, kind: str = "asd",
                 average: Optional[dict] = None, average_n: int = 0) -> dict:
         dt = 1.0 / self.fsamp if self.fsamp else 0.0
         out = {
-            "id": self.index,
+            "id": self.seq,
+            "epoch": self.epoch,
+            "index": self.index,
             "file": self.name,
             "path": self.path,
             "t_host": self.t_host,
@@ -253,6 +275,9 @@ class Acquisition:
             "triggered": self.triggered,
             "mb": self.mb,
             "channels": list(self.channels),
+            "overflow": dict(self.overflow),
+            "ranges": dict(self.ranges),
+            "offsets": dict(self.offsets),
             "kind": kind,
             "units": spectra.units(kind),
             "nperseg": self.nperseg,
@@ -290,6 +315,9 @@ class DaqSession(AcquisitionLoop):
         self._directory: Optional[str] = None
         self._files: list = []
         self._index = 0
+        self._seq = 0                     # every acquisition this session, all runs
+        # A new process counts from 0 again; the epoch tells a client so.
+        self._epoch = uuid.uuid4().hex
         self._latest: Optional[Acquisition] = None
         self._psd_sum: dict = {}
         self._psd_n = 0
@@ -299,6 +327,8 @@ class DaqSession(AcquisitionLoop):
         self._capture_started: Optional[float] = None
         self._bytes = 0
         self._gap_s = 0.0
+        #: label -> files in this run where that channel went over range
+        self._overflow_files: dict = {}
 
     # --- settings ---------------------------------------------------------
 
@@ -319,10 +349,25 @@ class DaqSession(AcquisitionLoop):
         with self._lock:
             return self._latest
 
+    def next_config(self, **changes: Any) -> DaqConfig:
+        """The settings a run started with *changes* would use.
+
+        Every setting carries over from the last run except the folder,
+        which is that run's alone: omitted means a new folder per run, as
+        documented. Kept, one client's folder became every later client's,
+        and runs that never asked for it were mixed into one folder (and
+        refused when their root name was already there)."""
+        with self._lock:
+            return replace(self._config, directory=None).updated(**changes)
+
     # --- planning ---------------------------------------------------------
 
-    def plan(self, cfg: Optional[DaqConfig] = None) -> DaqPlan:
-        """Resolve settings against the scope as it is configured now."""
+    def plan(self, cfg: Optional[DaqConfig] = None, exact: bool = True) -> DaqPlan:
+        """Resolve settings against the scope as it is configured now.
+
+        *exact* asks the driver. Without it the same answer comes from
+        arithmetic, for callers on a thread that must not call the driver
+        while an acquisition owns it."""
         cfg = cfg or self.config
         channels = [c.label for c in self._scope.enabled_channels]
         if not channels:
@@ -331,8 +376,13 @@ class DaqSession(AcquisitionLoop):
             raise RuntimeError("the usphere schema's first eight streams are "
                                "ai0..ai7; this scope has eight inputs")
         n = cfg.n_samples
-        timebase, interval_ns = self._scope.find_timebase(cfg.sample_rate, n)
-        _, max_samples = self._scope.get_timebase(timebase, n)
+        if exact:
+            timebase, interval_ns = self._scope.find_timebase(cfg.sample_rate, n)
+            _, max_samples = self._scope.get_timebase(timebase, n)
+        else:
+            timebase, interval_ns = ps.timebase_for_rate(cfg.sample_rate,
+                                                         len(channels))
+            max_samples = ps.max_block_samples(len(channels))
         if max_samples and n > max_samples:
             raise RuntimeError(
                 f"2^{cfg.n_bits} = {n:,} samples is more than the scope can hold "
@@ -340,17 +390,19 @@ class DaqSession(AcquisitionLoop):
                 f"({max_samples:,} max). Use fewer bits or fewer channels.")
         ranges = {label: self._scope.channels[Channel[label]].voltage_range.volts
                   for label in channels}
-        vmin, vmax, note = usphere_h5.rails_for(ranges)
+        offsets = {label: self._scope.channels[Channel[label]].analogue_offset
+                   for label in channels}
+        vmin, vmax, note = usphere_h5.rails_for(ranges, offsets)
         pre = min(n - 1, max(0, int(round(n * cfg.pretrigger / 100.0))))
         return DaqPlan(timebase, interval_ns, n, pre, tuple(channels), ranges,
-                       vmin, vmax, note)
+                       vmin, vmax, note, offsets)
 
-    def project(self, cfg: Optional[DaqConfig] = None) -> dict:
+    def project(self, cfg: Optional[DaqConfig] = None, exact: bool = True) -> dict:
         """Cost a run before committing to it: time, size, and what will bite."""
         cfg = cfg or self.config
         out: dict = {"config": cfg.to_dict(), "warnings": []}
         try:
-            plan = self.plan(cfg)
+            plan = self.plan(cfg, exact=exact)
         except Exception as exc:
             out["error"] = str(exc)
             return out
@@ -364,6 +416,7 @@ class DaqSession(AcquisitionLoop):
         out["total_seconds"] = plan.duration_s * files if files else None
         if plan.rails_note:
             out["warnings"].append(plan.rails_note)
+        out["warnings"].extend(self._trigger_warnings(cfg))
         rate_error = abs(plan.actual_rate_hz - cfg.sample_rate)
         if rate_error > cfg.sample_rate * 1e-9:
             out["warnings"].append(
@@ -385,6 +438,33 @@ class DaqSession(AcquisitionLoop):
                     f"{out['free_bytes'] / per_hour:.1f} hours")
         return out
 
+    def _trigger_warnings(self, cfg: DaqConfig) -> list:
+        """What Scope mode warns of, for a run's trigger. _arm clamps a level
+        past the source's window to its edge and arms anyway, so say it here:
+        a normal run would otherwise wait for ever, unexplained."""
+        if cfg.trigger == "off":
+            return []
+        try:
+            src = self._scope.channels[cfg.source]
+        except Exception:
+            return []
+        if not src.enabled:
+            return [f"trigger source {cfg.source.label} is switched off"]
+        lo, hi = src.input_window()
+        if lo < cfg.level < hi:
+            return []
+        # ABOVE and BELOW are level conditions: past the far end of the
+        # window they hold all the time rather than never.
+        if ((cfg.direction is ThresholdDirection.ABOVE and cfg.level <= lo)
+                or (cfg.direction is ThresholdDirection.BELOW and cfg.level >= hi)):
+            what = f"{cfg.direction.name} is always met, so every record starts at once"
+        elif cfg.trigger == "auto":
+            what = "the trigger can never fire, so every record waits out the auto timer"
+        else:
+            what = "the trigger can never fire, so the run waits for ever"
+        return [f"level {cfg.level:g} V is at or beyond channel {cfg.source.label}'s "
+                f"{lo:g}..{hi:g} V input window — {what}"]
+
     # --- control ----------------------------------------------------------
 
     def start(self, **changes: Any) -> dict:
@@ -393,7 +473,7 @@ class DaqSession(AcquisitionLoop):
                 raise RuntimeError("a DAQ run is already in progress")
             if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError("the previous DAQ thread has not exited yet")
-            cfg = self._config.updated(**changes)
+            cfg = self.next_config(**changes)
             self._config = cfg
             plan = self.plan(cfg)            # fail here, not inside the thread
             if free_bytes(self.recordings_dir) < plan.bytes_per_file() + MIN_FREE_BYTES:
@@ -409,6 +489,7 @@ class DaqSession(AcquisitionLoop):
             self._error = None
             self._bytes = 0
             self._gap_s = 0.0
+            self._overflow_files = {label: 0 for label in plan.channels}
             self._phase = "waiting" if cfg.trigger == "normal" else "acquiring"
             self._started_at = perf_counter()
             self._capture_started = None
@@ -476,12 +557,14 @@ class DaqSession(AcquisitionLoop):
                 "files_written": len(self._files),
                 "files_target": cfg.n_files,
                 "files": list(self._files[-10:]),
+                "overflow_files": dict(self._overflow_files),
                 "bytes_written": self._bytes,
                 "elapsed_s": (now - self._started_at) if self._started_at else 0.0,
                 "capture": capture,
                 "gap_s": round(self._gap_s, 3),
                 "average_n": self._psd_n,
-                "last_id": self._latest.index if self._latest else None,
+                "last_id": self._latest.seq if self._latest else None,
+                "epoch": self._epoch,          # what last_id counts in
                 "free_gb": round(free_bytes(self.recordings_dir) / 1e9, 2),
                 "error": self._error,
                 "stopped_reason": None if running else self._stopped_reason,
@@ -493,11 +576,18 @@ class DaqSession(AcquisitionLoop):
         """State, plus the last acquisition's preview if it is newer than *since*."""
         with self._lock:
             latest = self._latest
+            newest = self._seq
             average = dict(self._psd_sum)
             n = self._psd_n
             state = self.state()
+        since = int(since)
+        # A cursor past every id issued here comes from an earlier process
+        # (the panel restarted under an open page or dashboard card, which
+        # keeps its cursor): treat it as "nothing seen".
+        if since > newest:
+            since = -1
         preview = None
-        if latest is not None and latest.index > int(since):
+        if latest is not None and latest.seq > since:
             avg = {k: v / n for k, v in average.items()} if n else {}
             preview = latest.to_dict(max_points=max_points, kind=kind,
                                      average=avg, average_n=n)
@@ -507,10 +597,11 @@ class DaqSession(AcquisitionLoop):
 
     def _arm(self, cfg: DaqConfig) -> None:
         on = cfg.trigger != "off"
-        rng = self._scope.channels[cfg.source].voltage_range.volts
+        # At the input: what the ADC sees, less the source's offset.
+        lo, hi = self._scope.channels[cfg.source].input_window()
         self._scope.set_simple_trigger(
             enabled=on, source=cfg.source,
-            threshold_volts=max(-rng, min(rng, cfg.level)),
+            threshold_volts=max(lo, min(hi, cfg.level)),
             direction=cfg.direction, delay_samples=0,
             auto_trigger_ms=cfg.auto_ms if cfg.trigger == "auto" else 0)
 
@@ -523,6 +614,10 @@ class DaqSession(AcquisitionLoop):
         with self._lock:
             self._phase = "error"
             self._error = str(exc) or type(exc).__name__
+
+    def _failing(self) -> bool:
+        # Left for "waiting" or "acquiring" under the lock before a capture.
+        return self._phase == "error"
 
     def _work(self) -> None:
         for _ in self.iterations():
@@ -584,9 +679,16 @@ class DaqSession(AcquisitionLoop):
 
             with self._lock:
                 self._index += 1
+                self._seq += 1
+                acq.seq = self._seq
+                acq.epoch = self._epoch
                 self._files.append({"index": acq.index, "name": acq.name,
                                     "mb": acq.mb, "t_host": acq.t_host,
-                                    "triggered": acq.triggered})
+                                    "triggered": acq.triggered,
+                                    "overflow": dict(acq.overflow)})
+                for label, over in acq.overflow.items():
+                    if over:
+                        self._overflow_files[label] = self._overflow_files.get(label, 0) + 1
                 self._bytes += int(acq.mb * 1e6)
                 self._latest = acq
                 self._capture_started = None
@@ -608,10 +710,20 @@ class DaqSession(AcquisitionLoop):
             ai = usphere_h5.CHANNEL_TO_AI[label]
             factor = usphere_h5.scale_counts(plan.ranges[label],
                                              plan.voltage_min, plan.voltage_max)
-            scaled = np.rint(counts.astype(np.float32) * factor)
+            # usphere's reader is counts × LSB with no offset term, so the
+            # offset comes out of each row here: the file reads input volts.
+            shift = usphere_h5.offset_counts(plan.offsets.get(label, 0.0),
+                                             plan.voltage_min, plan.voltage_max)
+            scaled = counts.astype(np.float32) * factor
+            if shift:
+                scaled -= shift              # in place: 2^25 samples is 128 MB
+            np.rint(scaled, out=scaled)
             counts_by_ai[ai] = np.clip(scaled, -32768, 32767).astype(np.int16)
 
         fsamp = plan.actual_rate_hz
+        # Recorded, because the counts cannot show it: rescaled to the file's
+        # rails, a channel clipped on ±1 V beside a ±5 V one tops out at 6554.
+        over = {c: bool(cap.overflow.get(c, False)) for c in plan.channels}
         module = {
             usphere_h5.PICOSCOPE_MODULE: {
                 "instrument": "PicoScope 4824A",
@@ -628,7 +740,15 @@ class DaqSession(AcquisitionLoop):
                               else False),
                 "channel_labels": [str(x) for x in plan.channels],
                 "channel_ranges_volts": [float(plan.ranges[c]) for c in plan.channels],
+                # Already taken out of the counts; kept so the ADC's own
+                # reading (input + offset) can be recovered.
+                "channel_analogue_offset_volts": [float(plan.offsets.get(c, 0.0))
+                                                  for c in plan.channels],
+                "volts_formula": "counts * (voltage_max - voltage_min) / 65536, "
+                                 "input volts: the analogue offset is already "
+                                 "subtracted",
                 "channel_ai": [usphere_h5.CHANNEL_TO_AI[c] for c in plan.channels],
+                "channel_overflow": [over[c] for c in plan.channels],
             }
         }
         usphere_h5.write_counts(partial, counts_by_ai, n_samples=plan.n_samples,
@@ -640,7 +760,9 @@ class DaqSession(AcquisitionLoop):
             index=index, path=final, name=name, t_host=unix_time(), fsamp=fsamp,
             n_samples=plan.n_samples, triggered=cap.triggered,
             mb=round(os.path.getsize(final) / 1e6, 3),
-            channels=list(plan.channels))
+            channels=list(plan.channels), overflow=over,
+            ranges={c: float(plan.ranges[c]) for c in plan.channels},
+            offsets={c: float(plan.offsets.get(c, 0.0)) for c in plan.channels})
         if cfg.preview:
             self._reduce(acq, cap)
         return acq
@@ -659,14 +781,18 @@ class DaqSession(AcquisitionLoop):
             lo, hi = spectra.envelope(v, PREVIEW_BINS)
             acq.envelope[label] = (lo, hi)
             acq.measurements[label] = spectra.summarise(v, acq.fsamp)
+            if acq.measurements[label]:
+                acq.measurements[label]["overflow"] = bool(acq.overflow.get(label, False))
             f, pxx, nperseg = spectra.welch_psd(v, acq.fsamp, nperseg_bits=bits)
             acq.freqs = f
             acq.nperseg = nperseg
             acq.psd[label] = pxx
-            with self._lock:
+        # Every channel folded in, and the file counted, in one step: a poll
+        # between two channels' folds divided n+1 files' sum by n.
+        with self._lock:
+            for label, pxx in acq.psd.items():
                 if label in self._psd_sum and self._psd_sum[label].shape == pxx.shape:
                     self._psd_sum[label] = self._psd_sum[label] + pxx
                 else:
                     self._psd_sum[label] = pxx.copy()
-        with self._lock:
             self._psd_n += 1

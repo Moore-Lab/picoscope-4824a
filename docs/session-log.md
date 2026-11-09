@@ -8,6 +8,139 @@ Newest entries first. Keep entries short and factual; convert relative dates to 
 
 ---
 
+## 2026-10-25 — Scope mode hardened: the audit's 41 defects fixed
+
+Asked for on 2026-10-24: "really make sure that the scope mode is solid". A seven-lens audit
+(concurrency, trigger, timebase, UI, API, performance, hardware realism) ran on a frozen
+snapshot; every finding was reproduced and then checked by two independent verifiers. **41
+confirmed: 5 major, 33 minor, 3 notes.** They were fixed in 14 groups in scratch worktrees.
+Each group had an implementer, two adversarial reviewers who re-ran the audit's own
+reproductions, and up to two fix rounds. An end-to-end acceptance pass followed: three
+testers (Scope as a bench scope, DAQ and overlays, compatibility and teardown) and two
+whole-diff reviewers. The result was copied into this tree in one step. **510 tests**
+(121 before); the top-level suite passes.
+
+The majors:
+- **M1/M2 — stale pictures.** A page or the dashboard card kept the last id it saw, and ids
+  restart in a new process, so after a panel restart the old sweep or file stayed on screen
+  under a live-looking indicator. Sweep and DAQ sessions now carry an `epoch`; the page drops
+  a dead process's picture; and the server treats a `since` newer than anything it has
+  issued as -1, which covers clients that never reset theirs.
+- **M3 — over-range was decoded, then dropped.** It is now carried through: a badge, marked
+  measurements (p-p reads ≥, mean and rms ⚠, a railed input reads "at the rail"), the run
+  status (files clipped per channel), and every file type (`overflow` attributes; DAQ files
+  `channel_overflow` in the PicoScope module, usphere layout unchanged).
+- **M4 — one vertical scale for all channels.** Each channel now draws on its own range, the
+  level marker drags in the trigger source's units, and a click no longer moves a marker (m17).
+- **M5 — Save sweep wrote the newest sweep, not the one on screen.** The server keeps its last
+  100 sweeps and `sweep-save` takes `sweep_id` (and `epoch`); saves are locked and
+  idempotent (m26); saved metadata matches the capture: t=0 at the reference, `captured_iso`,
+  and a `# key=value` line in CSVs (m27).
+
+The minors, by area:
+- **Controller.** One RLock now covers device changes and starts (m1, m3, m7).
+  `AcquisitionLoop.active` stops other acquisitions and close/shutdown while a thread still
+  owns the unit (m5). One-shot captures can be cancelled by close/shutdown (m6).
+  `ps4000aStop` runs in a `finally` (m8). A `run_on_loop` timeout takes the change back off
+  the queue (m25).
+- **Trigger and generator.** The block trigger is owned by the controller and saved in presets
+  (m2). Offsets are range-checked (m21, m28). The analogue offset is handled end to end (m4):
+  volts = counts·range/max − offset, the threshold uses level + offset, and files record
+  `analogue_offset_volts`. **The offset's sign follows the ps4000aSetChannel docs and is
+  unmeasured on the rig.** The generator's state is in `status()`.
+- **Timebase.** The nearer of two timebases is now picked (m15), with exact interval
+  arithmetic (n2). The trace reaches both screen edges (m24). Warnings for "never fires",
+  "always fires" and too few samples say why (m22, n1).
+- **Page.** Offline state (m9), standing run mode on the server, and Single as a one-shot
+  (m10). A new atomic `sweep-run` command (m11; 43 commands now, and the top-level
+  `tests/test_panel_scope.py` count is bumped to match). `config_gen` stops a stale state
+  overwriting a local edit (m18). Level box (m19), slider (m20), view switching (m16), and
+  polling slowed while the pane is hidden.
+- **Status truth.** The indicator shows **Armed** until a sweep on new settings lands, and
+  Wait is timed from RunBlock (m12). A stopped scope reports `last_error` (m13). The plan
+  readout shows the current settings while stopped (m14). No driver call comes from an HTTP
+  thread while a loop owns the device: identity is cached at open, and plans are pure
+  arithmetic.
+- **API.** Non-finite, fractional and bool values and unknown keys on mutating commands get
+  a 400 that names the key (m29). preset-load is atomic (m30). Plot payloads are capped
+  (m31). Messages are clearer (n3). JSON 500s. An opt-in int16 sweep encoding is about 3.5×
+  smaller (m32), and the measurement cache is locked (m33).
+- **Simulator.** Overflow bits, offset, AC coupling, offset limits, thresholds in counts, and
+  level triggers on generator noise (m23).
+
+Also from the acceptance pass:
+- A DAQ folder set once no longer sticks.
+- Another client's preview=false no longer blanks the page.
+- Overlay labels name their run.
+- A run ended by a restart says so.
+- Disconnect reports a refused close.
+- The run average is read consistently.
+- A recorder no longer outlives its stream.
+- The DAQ trigger level box no longer sends 0 V for empty input.
+- Preset save/load is atomic.
+
+**New: `tools/rig_acceptance.py`.** Never run on hardware here; `--sim` is its self-test, and
+`--real` needs the AWG cabled into A and a typed confirmation. It measures what only the
+unit can show: the offset's sign, ABOVE/BELOW gating, level accuracy, the overflow bit
+mapping, the slow-timebase interval, and transfer rates.
+
+**Compatibility.**
+- The new page works against the old backend. Known limits there: no standing mode after a
+  reload, a 404 then a fallback for `sweep-run`, and Save sweep warns that it saved the
+  latest sweep.
+- The dashboard card's calls are all unchanged.
+- Python reaches the live panel only when it is restarted.
+
+**Parent repo.** Two `dashboard.js` patches, both backward compatible, were applied by the
+dashboard session on 2026-10-25 and logged in the parent's session log. One drops a dead
+process's file on an epoch change: since == the new newest id could otherwise hide the new
+process's file. The other uses the overflow flag and the offset in the card's clip check.
+
+**Still open.** `list_devices` still enumerates USB from an HTTP thread. All of the above has
+been verified on the simulator and fake drivers only; the rig acceptance script is the next
+step on the unit.
+
+## 2026-10-24 — The page is DAQ first: DAQ | Scope, wipe-and-redraw, overlays, 2^16
+
+Asked for: DAQ is the scope's main job, so it is what the page shows; the only other mode is
+Scope; each completed acquisition wipes the plot and draws the new one; overlays, added one
+at a time, so a benchmark stays up while the live plot keeps redrawing; 2^16 samples by
+default.
+
+- **Two modes.** The switch is DAQ | Scope, and the page opens on DAQ. Roll (streaming) is
+  gone from the page; `stream-*` and `record-*` stay in the CLI and API, and the page shows
+  a banner, with a Stop button, if one is started that way, because neither mode can start
+  while it runs. Files is a separate button, not a mode: it never takes the instrument
+  from anything, and a second press returns to the mode you were in. Switching to DAQ
+  stops a running scope; switching to Scope during a DAQ run is refused with a message
+  rather than stopping a dataset.
+- **Wipe and redraw.** The run's averaged ASD is no longer drawn by default (it is
+  accumulation, the opposite of what was asked); *also show the run's averaged ASD* puts it
+  back.
+- **Overlays.** + Pin current (freezes the acquisition on screen), + Add file… (a picker
+  over the recordings: a file, or *+ average of N* on a run folder), ✕ per overlay, Clear.
+  Dashed, a colour per overlay and a dash pattern per channel, drawn under the live curves.
+  Kept in `localStorage` (numbers rounded to 5 significant figures; ids reissued on load so
+  ✕ cannot match two). A saved file's ASD uses the live acquisition's Welch length.
+- **2^16 default** in `DaqConfig`, the `bits` parameter and the page. The xsphere-daq
+  dashboard's scope card passes its own `bits: 20`, so it is unchanged.
+- **Bug found while verifying, fixed: a new run's first files were not drawn.** The
+  preview id was the file index, which restarts each run, and both the page and the
+  dashboard card ask for "newer than the id I last saw". After a 4-file run, the next run's
+  files 0-3 never appeared. Previews now carry a session-wide `seq` as their `id` (and the
+  file index as `index`); `tests/test_daq.py` pins it, and fails on the old code.
+- **Also fixed:** on load the run plan read "connect the scope" when the scope was already
+  open (it was costed before the first status arrived); it is costed again whenever the
+  connection changes.
+
+Verified in the browser against the simulator: opens on DAQ at 2^16; a 1-file run after a
+3-file run shows; a pinned overlay stays while live_0…live_3 replace each other; file and
+run-average overlays; ✕, Clear, persistence over reload; Scope sweeps; DAQ stops the scope;
+Scope refused during a run; Files toggles back. 121 tests pass.
+
+Scope mode was audited in parallel by a multi-agent review on a frozen snapshot; the fixes
+are in the 2026-10-25 entry above.
+
 ## 2026-10-14 — DAQ mode: the scope as a usphere DAQ, and a viewer for the files
 
 The scope can now be used the way `Moore-Lab/usphere-DAQ` uses its NI PXIe-6363: a record

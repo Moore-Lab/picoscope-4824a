@@ -131,6 +131,16 @@ def _label(path: str, ai: str, with_file: bool) -> str:
     return f"{name} · {scope_label}" if with_file else scope_label
 
 
+def _plot_points(max_points, notes: list) -> int:
+    """*max_points*, held to :data:`spectra.MAX_PLOT_POINTS`, saying so."""
+    n = int(max_points)
+    if n > spectra.MAX_PLOT_POINTS:
+        notes.append(f"max_points is at most {spectra.MAX_PLOT_POINTS}; "
+                     "the file keeps every sample")
+        return spectra.MAX_PLOT_POINTS
+    return n
+
+
 def waveform(root: str, paths, channels=None, max_points: int = 1500,
              band: Optional[dict] = None) -> dict:
     """Time traces, reduced to *max_points* bins each, min and max per bin."""
@@ -139,6 +149,7 @@ def waveform(root: str, paths, channels=None, max_points: int = 1500,
         raise ValueError("give at least one file")
     wanted = split_list(channels)
     series, notes = [], []
+    max_points = _plot_points(max_points, notes)
     many = len(files) > 1
     for path in files:
         for ai in _channels_for(path, wanted):
@@ -208,6 +219,7 @@ def spectrum(root: str, paths=None, directory: Optional[str] = None,
         raise ValueError("give files, or a folder to average over")
     wanted = split_list(channels)
     series, notes = [], []
+    max_points = _plot_points(max_points, notes)
     many = len(files) > 1
     nperseg_used, fsamp_used = 0, 0.0
 

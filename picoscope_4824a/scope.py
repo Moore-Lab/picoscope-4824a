@@ -34,6 +34,7 @@ status from open as a failure means never opening the scope at all.
 from __future__ import annotations
 
 import ctypes
+import math
 import threading
 import time
 from ctypes import byref, c_float, c_int16, c_int32, c_uint32, create_string_buffer
@@ -81,6 +82,11 @@ class ChannelConfig:
     voltage_range: Range = Range.R_5V
     analogue_offset: float = 0.0
 
+    def input_window(self) -> tuple[float, float]:
+        """The input volts the ADC can see: ±range, less the offset it adds."""
+        rng = self.voltage_range.volts
+        return -rng - self.analogue_offset, rng - self.analogue_offset
+
     def to_dict(self) -> dict:
         return {
             "channel": self.channel.label,
@@ -90,6 +96,9 @@ class ChannelConfig:
             "range_volts": self.voltage_range.volts,
             "range_label": self.voltage_range.label,
             "analogue_offset": self.analogue_offset,
+            # Volts are input volts, so the ADC's window at the input is
+            # this, not ±range: a page draws the screen on it.
+            "input_window": list(self.input_window()),
         }
 
 
@@ -112,6 +121,29 @@ class TriggerConfig:
             "delay_samples": self.delay_samples,
             "auto_trigger_ms": self.auto_trigger_ms,
         }
+
+
+#: ps4000aSetSimpleTrigger takes autoTrigger_ms as an int16 and the delay as a
+#: uint32, and ctypes wraps anything outside them without a word: 40000 ms
+#: arrives as -25536, and 70000 as a 4.5 s timer that the triggered/auto
+#: classification, comparing against 70 s, would then misread.
+AUTO_TRIGGER_MS_MAX = 32767
+DELAY_SAMPLES_MAX = 2 ** 32 - 1
+
+
+def check_trigger_args(threshold_volts: float, delay_samples: int,
+                       auto_trigger_ms: int) -> None:
+    """Refuse trigger settings the driver call cannot carry as given."""
+    if not math.isfinite(threshold_volts):
+        raise ValueError(f"trigger threshold must be a finite number of volts, "
+                         f"got {threshold_volts!r}")
+    if not 0 <= delay_samples <= DELAY_SAMPLES_MAX:
+        raise ValueError(f"trigger delay must be 0..{DELAY_SAMPLES_MAX} samples, "
+                         f"got {delay_samples!r}")
+    if not 0 <= auto_trigger_ms <= AUTO_TRIGGER_MS_MAX:
+        raise ValueError(f"auto_trigger_ms must be 0..{AUTO_TRIGGER_MS_MAX} (an "
+                         f"int16 in the driver; 0 waits for ever), "
+                         f"got {auto_trigger_ms!r}")
 
 
 class CaptureCancelled(Exception):
@@ -169,6 +201,11 @@ class Capture:
     #: Seconds the capture sat armed, waiting for its trigger.
     wait_s: Optional[float] = None
     timebase: Optional[int] = None
+    #: Channel label -> the range in volts the block was taken on.
+    ranges: dict[str, float] = field(default_factory=dict)
+    #: Channel label -> its analogue offset then, in volts: already taken out
+    #: of :attr:`volts`, still in :attr:`counts`.
+    offsets: dict[str, float] = field(default_factory=dict)
 
     @property
     def time_s(self) -> np.ndarray:
@@ -244,6 +281,11 @@ class PicoScope4824A:
         #: — see the module docstring.
         self._buffers: dict[tuple[Channel, str], np.ndarray] = {}
         self._lock = threading.RLock()
+        #: What the unit says about itself, read once at open: it cannot
+        #: change while the unit is open, and status asks for it every poll
+        #: from threads that must not call the driver beside an acquisition.
+        self._info: Optional[dict] = None
+        self._awg_limits: Optional[dict] = None
 
     # --- lifecycle --------------------------------------------------------
 
@@ -276,6 +318,14 @@ class PicoScope4824A:
         *serial* selects a specific unit (e.g. ``"JY140/0294"``); ``None`` takes
         the first one found.
         """
+        # Held until identity and AWG limits are cached. The unit counts as
+        # open before then, so a status poll from another thread could find
+        # the caches empty and read them from the driver itself, beside this
+        # thread's SetChannel calls; info() and the AWG limits wait instead.
+        with self._lock:
+            self._open_unit(serial)
+
+    def _open_unit(self, serial: Optional[str]) -> None:
         if self._open:
             return
         target = serial.encode("ascii") if serial else None
@@ -308,19 +358,31 @@ class PicoScope4824A:
         if self._lib.ps4000aMaximumValue(self._handle, byref(mx)) == ps.PICO_OK and mx.value:
             self._max_adc = mx.value
         self.apply_channels()
+        # Now, while nothing else can be using the unit. A read that fails
+        # is left for the first caller to retry.
+        try:
+            self._info = self._read_info()
+        except Exception:
+            self._info = None
+        try:
+            self._awg_limits = self._read_awg_limits()
+        except Exception:
+            self._awg_limits = None
 
     def close(self) -> None:
         """Stop acquisition and release the device. Safe to call twice."""
-        if not self._open:
-            return
-        try:
-            self._lib.ps4000aStop(self._handle)
-        except Exception:
-            pass
-        self._lib.ps4000aCloseUnit(self._handle)
-        self._open = False
-        self._handle = c_int16(0)
-        self._buffers.clear()
+        with self._lock:                  # not under an info() reading the caches
+            if not self._open:
+                return
+            try:
+                self._lib.ps4000aStop(self._handle)
+            except Exception:
+                pass
+            self._lib.ps4000aCloseUnit(self._handle)
+            self._open = False
+            self._handle = c_int16(0)
+            self._buffers.clear()
+            self._info = self._awg_limits = None    # the next open may be another unit
 
     def __enter__(self) -> "PicoScope4824A":
         self.open()
@@ -346,8 +408,14 @@ class PicoScope4824A:
         return buf.value.decode("ascii", errors="replace").strip()
 
     def info(self) -> dict:
-        """Everything the unit will tell us about itself."""
-        self._require_open()
+        """Everything the unit will tell us about itself, as read at open."""
+        with self._lock:                  # an open in progress fills it
+            self._require_open()
+            if self._info is None:
+                self._info = self._read_info()
+            return dict(self._info)
+
+    def _read_info(self) -> dict:
         out: dict[str, object] = {}
         for item in ps.PicoInfo:
             try:
@@ -425,6 +493,7 @@ class PicoScope4824A:
         40 MS/s with 5-8), so timebase 0 is rejected once a fifth comes on.
         """
         self._require_open()
+        ps.check_timebase(timebase)
         interval = c_float(0)
         max_samples = c_int32(0)
         status = self._lib.ps4000aGetTimebase2(
@@ -440,6 +509,12 @@ class PicoScope4824A:
         Returns ``(timebase, actual_interval_ns)``. Walks upward from the ideal
         value so a rate the current channel count cannot sustain degrades to the
         nearest achievable one rather than raising.
+
+        "No faster" is judged on the exact interval, 12.5 ns × (tb + 1), and
+        that is what is returned. The driver reports it as a float32, which
+        above about 1 s per sample rounds every candidate to just below the
+        ideal, so all eight were refused. The driver still decides whether a
+        timebase is allowed at all (channel count, memory).
         """
         self._require_open()
         if sample_rate_hz <= 0:
@@ -448,13 +523,17 @@ class PicoScope4824A:
         start = ps.interval_ns_to_timebase(ideal_ns)
         last_error: Optional[PicoError] = None
         for tb in range(max(0, start), max(0, start) + 8):
+            interval_ns = ps.timebase_to_interval_ns(tb)
+            # Relative slack for float64 rounding of ideal_ns only: adjacent
+            # timebases differ by at least 1 part in 2^32, far more than this.
+            if interval_ns < ideal_ns * (1.0 - 1e-12):
+                continue
             try:
-                interval_ns, _ = self.get_timebase(tb, n_samples)
+                self.get_timebase(tb, n_samples)
             except PicoError as exc:
                 last_error = exc
                 continue
-            if interval_ns >= ideal_ns - 1e-9:
-                return tb, interval_ns
+            return tb, interval_ns
         if last_error is not None:
             raise last_error
         raise PicoError(0x0E, "ps4000aGetTimebase2",
@@ -462,9 +541,7 @@ class PicoScope4824A:
 
     def max_sample_rate(self) -> float:
         """Peak sample rate for the current channel count, in samples/second."""
-        n = len(self.enabled_channels)
-        return float(ps.MAX_RATE_1_TO_4_CHANNELS if n <= 4
-                     else ps.MAX_RATE_5_TO_8_CHANNELS)
+        return ps.max_sample_rate(len(self.enabled_channels))
 
     # --- trigger ----------------------------------------------------------
 
@@ -480,8 +557,12 @@ class PicoScope4824A:
         block capture if the edge never comes, so the default is 1 s.
         """
         self._require_open()
-        threshold = ps.volts_to_adc(threshold_volts,
-                                    self.channels[source].voltage_range)
+        check_trigger_args(threshold_volts, delay_samples, auto_trigger_ms)
+        # *threshold_volts* is at the input; the trigger compares ADC counts,
+        # and the ADC sees the input plus the source's analogue offset.
+        src = self.channels[source]
+        threshold = ps.volts_to_adc(threshold_volts, src.voltage_range,
+                                    src.analogue_offset)
         status = self._lib.ps4000aSetSimpleTrigger(
             self._handle, c_int16(1 if enabled else 0), c_int32(int(source)),
             c_int16(threshold), c_int32(int(direction)),
@@ -535,7 +616,8 @@ class PicoScope4824A:
                       timebase: Optional[int] = None,
                       pre_trigger_samples: int = 0,
                       timeout_s: Optional[float] = 10.0,
-                      cancel: Optional[threading.Event] = None) -> Capture:
+                      cancel: Optional[threading.Event] = None,
+                      on_ready: Optional[Callable[[], None]] = None) -> Capture:
         """Run one block capture and return the data.
 
         Give either *sample_rate_hz* (converted to the nearest achievable
@@ -543,6 +625,10 @@ class PicoScope4824A:
         *timeout_s* elapses (``None`` waits indefinitely — a normal-mode trigger
         that never comes), or *cancel* is set from another thread, which stops
         the driver and raises :class:`CaptureCancelled`.
+
+        *on_ready*, if given, is called once the unit reports the block
+        collected, before the transfer: what a capture spent armed and
+        collecting, without the USB transfer that follows.
 
         The trigger event lands at index ``pre_trigger_samples`` of the returned
         buffer (verified on the rig), so :attr:`Capture.trigger_index` is exact.
@@ -566,6 +652,11 @@ class PicoScope4824A:
             interval_ns, _ = self.get_timebase(timebase, n_samples)
 
         buffers = {ch: self._register_buffer(ch, n_samples)[0] for ch in active}
+        # What the block is armed with: the samples are converted and the
+        # trigger judged by these, whatever changes before GetValues returns.
+        ranges = {ch: self.channels[ch].voltage_range for ch in active}
+        offsets = {ch: self.channels[ch].analogue_offset for ch in active}
+        trig = self.trigger
 
         time_indisposed = c_int32(0)
         t_run = time.perf_counter()
@@ -584,35 +675,42 @@ class PicoScope4824A:
         poll_s = min(0.01, max(0.001, collect_s / 50))
         deadline = None if timeout_s is None else t_run + float(timeout_s)
         ready = c_int16(0)
-        while True:
-            ps.check(self._lib.ps4000aIsReady(self._handle, byref(ready)),
-                     "ps4000aIsReady")
-            if ready.value:
-                break
-            if cancel is not None and cancel.is_set():
-                self._lib.ps4000aStop(self._handle)
-                raise CaptureCancelled("block capture cancelled")
-            if deadline is not None and time.perf_counter() > deadline:
-                self._lib.ps4000aStop(self._handle)
-                raise PicoError(0x3008, "capture_block",
-                                f"no capture within {timeout_s:g} s "
-                                "(waiting on a trigger that never came?)")
-            time.sleep(poll_s)
-        elapsed = time.perf_counter() - t_run
-
         got = c_uint32(n_samples)
         overflow = c_int16(0)
-        status = self._lib.ps4000aGetValues(
-            self._handle, c_uint32(0), byref(got), c_uint32(1),
-            c_int32(int(RatioMode.NONE)), c_uint32(0), byref(overflow))
-        ps.check(status, "ps4000aGetValues")
-        self._lib.ps4000aStop(self._handle)
+        try:
+            while True:
+                ps.check(self._lib.ps4000aIsReady(self._handle, byref(ready)),
+                         "ps4000aIsReady")
+                if ready.value:
+                    break
+                if cancel is not None and cancel.is_set():
+                    raise CaptureCancelled("block capture cancelled")
+                if deadline is not None and time.perf_counter() > deadline:
+                    raise PicoError(ps.PICO_TIMEOUT, "capture_block",
+                                    f"no capture within {timeout_s:g} s "
+                                    "(waiting on a trigger that never came?)")
+                time.sleep(poll_s)
+            elapsed = time.perf_counter() - t_run
+            if on_ready is not None:
+                on_ready()
+
+            status = self._lib.ps4000aGetValues(
+                self._handle, c_uint32(0), byref(got), c_uint32(1),
+                c_int32(int(RatioMode.NONE)), c_uint32(0), byref(overflow))
+            ps.check(status, "ps4000aGetValues")
+        finally:
+            # On every exit, a driver error included: a block left armed is
+            # still armed when the loop re-arms on top of it after its pause.
+            try:
+                self._lib.ps4000aStop(self._handle)
+            except Exception:
+                pass
 
         n = got.value
         counts = {ch.label: buffers[ch][:n].copy() for ch in active}
         volts = {
             ch.label: ps.adc_to_volts(counts[ch.label].astype(np.float32),
-                                      self.channels[ch].voltage_range)
+                                      ranges[ch], offsets[ch])
             for ch in active
         }
         over = {ch.label: bool(overflow.value & (1 << int(ch))) for ch in active}
@@ -622,12 +720,13 @@ class PicoScope4824A:
         # one so a zero from the driver cannot inflate the armed wait.
         collect_s = max(time_indisposed.value / 1000.0, collect_s)
         wait_s = max(0.0, elapsed - collect_s)
-        trig = self.trigger
         return Capture(active, counts, volts, interval_ns, n, over,
                        trigger_index=(pre - trig.delay_samples
                                       if trig.enabled else None),
                        triggered=classify_trigger(trig, wait_s),
-                       wait_s=wait_s, timebase=timebase)
+                       wait_s=wait_s, timebase=timebase,
+                       ranges={ch.label: r.volts for ch, r in ranges.items()},
+                       offsets={ch.label: o for ch, o in offsets.items()})
 
     # --- streaming (raw driver calls; see streaming.py for the thread) -----
 
@@ -740,8 +839,14 @@ class PicoScope4824A:
         ps.check(status, "ps4000aSetSigGenBuiltIn", "off")
 
     def arbitrary_waveform_limits(self) -> dict:
-        """AWG sample range and buffer-length limits, straight from the driver."""
-        self._require_open()
+        """AWG sample range and buffer-length limits, from the driver at open."""
+        with self._lock:                  # an open in progress fills it
+            self._require_open()
+            if self._awg_limits is None:
+                self._awg_limits = self._read_awg_limits()
+            return dict(self._awg_limits)
+
+    def _read_awg_limits(self) -> dict:
         mn, mx = c_int16(0), c_int16(0)
         lo, hi = c_uint32(0), c_uint32(0)
         status = self._lib.ps4000aSigGenArbitraryMinMaxValues(

@@ -101,6 +101,7 @@ WAVES = ("SINE", "SQUARE", "TRIANGLE", "RAMP_UP", "RAMP_DOWN", "SINC",
 SWEEP_MODES = ("auto", "normal", "single", "none")
 DAQ_TRIGGERS = ("off", "auto", "normal")
 SPECTRUM_KINDS = ("asd", "psd")
+TRACE_ENCODINGS = ("float", "int16")
 
 #: The trigger half of a DAQ run, shared by daq-start and daq-plan. Off by
 #: default: the NI DAQ this mode mirrors free-runs, and most runs want that.
@@ -125,7 +126,7 @@ DAQ_TRIGGER_PARAMS = (
 DAQ_RUN_PARAMS = (
     Param("bits", "int",
           "Record length as a power of two: 2^bits samples per file, the way "
-          "usphere-DAQ specifies it. 20 is 1,048,576.", default=20),
+          "usphere-DAQ specifies it. 16 is 65,536; 20 is 1,048,576.", default=16),
     Param("rate", "float",
           "Sample rate per channel. The nearest timebase the scope can give is "
           "used, and that actual rate is what every file records.",
@@ -156,7 +157,9 @@ SWEEP_SETTINGS = (
           "auto: capture anyway if no trigger arrives in time, so the trace "
           "never freezes (the usual choice). normal: capture only on a "
           "trigger and hold the last sweep meanwhile. single: stop after one "
-          "triggered sweep. none: trigger off, free-run. Unchanged if omitted.",
+          "triggered sweep, then go back to the standing mode: the last "
+          "auto, normal or none set (state config.run_mode). none: trigger "
+          "off, free-run. Unchanged if omitted.",
           choices=SWEEP_MODES),
     Param("source", "enum", "Channel to trigger on. It must be switched on. "
                             "Unchanged if omitted.", choices=CHANNELS),
@@ -172,9 +175,10 @@ SWEEP_SETTINGS = (
           "Where the trigger sits across the screen: 0 = left edge, 50 = "
           "centre, 100 = right edge. Unchanged if omitted.", unit="%"),
     Param("samples", "int",
-          "Target samples per sweep. At fast timebases the sample rate "
-          "ceiling (80 MS/s with 1-4 channels on) allows fewer. Unchanged if "
-          "omitted."),
+          "Target samples per sweep. The nearest timebase sets the count, "
+          "so it can land up to about 1.4x either side; at fast timebases "
+          "the sample rate ceiling (80 MS/s with 1-4 channels on, 40 with "
+          "5-8) allows fewer. Unchanged if omitted."),
     Param("auto_ms", "int",
           "How long auto mode waits before capturing untriggered. 0 = "
           "automatic: the longer of 200 ms and one sweep. Max 32767 (the "
@@ -222,6 +226,13 @@ COMMANDS: tuple[Command, ...] = (
     Command(
         name="ping", group="device", handler="ping",
         summary="Check the scope is still responding.",
+        detail="While an acquisition owns the device the unit is not pinged "
+               "beside it: busy names the acquisition, and alive comes from "
+               "it, which polls the unit as it captures. One in its error "
+               "phase pings the unit on its own thread (pinged: true). "
+               "Answers at once rather than wait behind another command in "
+               "progress (an open, a stop or a close can take seconds): "
+               "alive null, or false while the unit is not yet open.",
     ),
     Command(
         name="flash", group="device", handler="flash_led", mutates=True,
@@ -248,7 +259,9 @@ COMMANDS: tuple[Command, ...] = (
                   default="R_5V"),
             Param("coupling", "enum", "Input coupling.", choices=COUPLINGS,
                   default="DC"),
-            Param("offset", "float", "Analogue offset added before the ADC.",
+            Param("offset", "float", "Analogue offset added before the ADC. "
+                                     "Volts, levels and files stay input volts; "
+                                     "the input window becomes ±range - offset.",
                   default=0.0, unit="V"),
         ),
     ),
@@ -263,9 +276,11 @@ COMMANDS: tuple[Command, ...] = (
     Command(
         name="trigger-set", group="trigger", handler="set_trigger", mutates=True,
         summary="Arm or disarm the simple edge/level trigger.",
-        detail="auto_trigger_ms is a rescue timer: after this long without an "
-               "edge the scope captures anyway. Zero waits forever, which will "
-               "hang a block capture if the edge never arrives.",
+        detail="The trigger capture uses: it is re-sent before every shot, and "
+               "scope and DAQ modes arm their own. auto_trigger_ms is a rescue "
+               "timer: after this long without an edge the scope captures "
+               "anyway. Zero waits forever, which will hang a block capture if "
+               "the edge never arrives.",
         params=(
             Param("enabled", "bool", "Arm (true) or disarm (false).", default=True),
             Param("source", "enum", "Channel to trigger on.", choices=CHANNELS,
@@ -273,10 +288,11 @@ COMMANDS: tuple[Command, ...] = (
             Param("threshold", "float", "Trigger level.", default=0.0, unit="V"),
             Param("direction", "enum", "Edge or level sense.",
                   choices=DIRECTIONS, default="RISING"),
-            Param("delay", "int", "Samples to wait after the trigger.", default=0),
+            Param("delay", "int", "Samples to wait after the trigger, "
+                                  "0 to 4294967295.", default=0),
             Param("auto_trigger_ms", "int",
-                  "Capture anyway after this long. 0 = wait forever.",
-                  default=1000, unit="ms"),
+                  "Capture anyway after this long. 0 = wait forever. Max 32767 "
+                  "(the driver's limit).", default=1000, unit="ms"),
         ),
     ),
 
@@ -305,7 +321,9 @@ COMMANDS: tuple[Command, ...] = (
         name="timebase", group="capture", handler="describe_timebase",
         summary="What sample rates are achievable right now.",
         detail="Depends on how many channels are enabled, so it reflects the "
-               "current configuration.",
+               "current configuration. While an acquisition owns the device, "
+               "or another command (a stop, say) holds it, it is worked out "
+               "rather than asked of the driver.",
         params=(Param("rate", "float", "Rate to resolve to a timebase.",
                       default=1e6, unit="Hz"),),
     ),
@@ -334,29 +352,73 @@ COMMANDS: tuple[Command, ...] = (
         params=SWEEP_SETTINGS,
     ),
     Command(
+        name="sweep-run", group="sweep", handler="run_sweep", mutates=True,
+        summary="Run the scope with these settings: re-arm it if it is "
+                "running, start it if not.",
+        detail="What the page's Run and Single use. Decided on the server in "
+               "one step: a client that picks sweep-set or sweep-start from "
+               "what it last saw can find that a single sweep has landed and "
+               "stopped the scope since, and a sweep-set would then only store "
+               "the mode. Run passes the standing mode (state config.run_mode).",
+        params=SWEEP_SETTINGS,
+    ),
+    Command(
         name="sweep-trace", group="sweep", handler="sweep_trace",
         summary="The latest sweep and the scope's state.",
         detail="Per-channel min/max per bin (so a one-sample glitch still "
                "shows), times relative to the trigger, and measurements: "
                "Vpp, mean, RMS and — when it can be trusted — frequency. "
+               "overflow marks each channel that went past its range (the "
+               "driver's over-range bit): its trace is clipped, and its "
+               "measurements carry overflow: true. "
                "state.indicator is the scope's corner status: trig'd, auto, "
-               "wait, armed, free-run, stop or error.",
+               "wait, armed, free-run, stop or error. state.plan is what the "
+               "current settings resolve to, stopped or not; a stopped scope "
+               "reports error null and what it last failed on as last_error.",
         params=(
             Param("since", "int",
                   "Only include trace data if a sweep newer than this id "
-                  "exists. The state is always included.", default=-1),
-            Param("max_points", "int", "Bins per channel.", default=1000),
+                  "exists. The state is always included. Ids start again "
+                  "in a new server process (state.epoch changes); a since "
+                  "past the newest id counts as -1.", default=-1),
+            Param("max_points", "int",
+                  "Bins per channel, at most 8192. sweep-save keeps every "
+                  "sample.", default=1000),
+            Param("encoding", "enum",
+                  "How each trace's min and max are sent. float: lists of "
+                  "volts. int16: about a quarter of the bytes — each is a "
+                  "base64 string of little-endian int16 codes, with the "
+                  "channel's zero and scale beside them: volts = zero + "
+                  "code × scale, never more than half an ADC count from "
+                  "the volts. The sweep then carries encoding: int16.",
+                  choices=TRACE_ENCODINGS, default="float"),
         ),
     ),
     Command(
         name="sweep-save", group="sweep", handler="save_sweep", mutates=True,
-        summary="Save the last sweep, every sample, to the recordings folder.",
-        detail="Time is measured from the trigger. HDF5 keeps raw ADC counts "
-               "plus the ranges and trigger settings; CSV is volts.",
+        summary="Save a sweep, every sample, to the recordings folder: the "
+                "latest, or one by id.",
+        detail="Time is measured from where the screen puts t = 0: the "
+               "trigger, or for a free-run sweep the position marker. HDF5 "
+               "keeps raw ADC counts plus the ranges and trigger settings, and "
+               "marks a clipped channel's dataset overflow=True. CSV is volts "
+               "under one '# key=value …' line of the same settings, status, "
+               "ranges and overflow flags (read it with comment='#' in pandas, "
+               "skiprows=2 in numpy). The reply's sweep_id says which sweep "
+               "was saved, and its overflow names any channel that clipped.",
         params=(
             Param("name", "str", "Name stem for the file.", default="sweep"),
             Param("format", "enum", "Output format.", choices=("hdf5", "csv"),
                   default="hdf5"),
+            Param("sweep_id", "int",
+                  "Which sweep, by its sweep-trace id; -1 for the latest. The "
+                  "scope holds its last 100 sweeps, fewer when they are big "
+                  "(64 MB); an older one is refused, not swapped for another.",
+                  default=-1),
+            Param("epoch", "str",
+                  "The epoch sweep_id counts in (sweep-trace gives it). Ids "
+                  "start again in every server process; given, a sweep from "
+                  "an earlier one is refused, not mistaken for this one's."),
         ),
     ),
 
@@ -379,11 +441,17 @@ COMMANDS: tuple[Command, ...] = (
     ),
     Command(
         name="daq-stop", group="daq", handler="stop_daq", mutates=True,
-        summary="Stop the run after the acquisition in progress.",
+        summary="Stop the run now: a record still being captured is dropped.",
+        detail="Files already written are kept, and one whose capture has "
+               "finished is still written. A run stopped before its first "
+               "file leaves an empty folder.",
     ),
     Command(
         name="daq-status", group="daq", handler="daq_status",
         summary="Run progress: phase, files written, disk, the current record.",
+        detail="overflow_files counts, per channel, the files in this run "
+               "where it went past its range; each file records it in its "
+               "PicoScope module as channel_overflow.",
     ),
     Command(
         name="daq-plan", group="daq", handler="plan_daq",
@@ -399,10 +467,15 @@ COMMANDS: tuple[Command, ...] = (
         summary="The last acquisition's waveform and spectrum, with the run state.",
         detail="What the page draws after each file: a min/max envelope of the "
                "record, its ASD, and the PSD-averaged ASD over the run so far. "
+               "overflow marks each channel that went past its range in that "
+               "acquisition, as its measurements do; ranges are the ones it "
+               "was taken on. "
                "'since' skips a preview already seen.",
         params=(
-            Param("since", "int", "Only return a preview newer than this id.",
-                  default=-1),
+            Param("since", "int",
+                  "Only return a preview newer than this id. Ids start again "
+                  "in a new server process (state.epoch changes); a since "
+                  "past the newest id counts as -1.", default=-1),
             Param("max_points", "int", "Points per curve.", default=1200),
             Param("kind", "enum", "Spectrum to return.", choices=SPECTRUM_KINDS,
                   default="asd"),
@@ -429,7 +502,8 @@ COMMANDS: tuple[Command, ...] = (
             Param("channels", "str",
                   "Channels, comma-separated: A-H, or ai0-ai31. Omit for every "
                   "channel the file recorded."),
-            Param("max_points", "int", "Points per trace.", default=1500),
+            Param("max_points", "int", "Points per trace, at most 8192.",
+                  default=1500),
         ) + BAND_PARAMS,
     ),
     Command(
@@ -452,7 +526,8 @@ COMMANDS: tuple[Command, ...] = (
                   default=14),
             Param("average", "bool",
                   "Combine the files into one curve per channel.", default=False),
-            Param("max_points", "int", "Points per curve.", default=1500),
+            Param("max_points", "int", "Points per curve, at most 8192.",
+                  default=1500),
         ) + BAND_PARAMS,
     ),
 
@@ -495,7 +570,8 @@ COMMANDS: tuple[Command, ...] = (
     Command(
         name="stream-traces", group="stream", handler="stream_traces",
         summary="The live min/max/mean envelope per channel.",
-        params=(Param("max_points", "int", "Points per channel.", default=1000),),
+        params=(Param("max_points", "int", "Points per channel, at most 8192.",
+                      default=1000),),
     ),
     Command(
         name="measure", group="stream", handler="measure",

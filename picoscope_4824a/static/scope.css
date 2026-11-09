@@ -41,6 +41,13 @@ input:focus, select:focus { border-color:#4a8; }
 
 .badge { font-size:11px; border-radius:10px; padding:2px 8px; }
 .warn-badge { background:#3a2a14; border:1px solid #a83; color:#fd8; }
+.off-badge { background:#5a1a1a; border:1px solid #a33; color:#fff; font-weight:600; }
+/* Over range: a channel clipped at its rails. Red, like the recording pill:
+   the data looks fine and is not. */
+.over { background:#7a1414; border:1px solid #e44; color:#fff; border-radius:3px;
+        padding:0 4px; font-size:10px; font-weight:700; letter-spacing:.04em; }
+.over-text { color:#f88; }
+table td.num.clip { color:#f99; }
 
 /* ------------------------------------------------------------- action bar */
 .bar { display:flex; align-items:center; gap:8px; padding:8px 14px;
@@ -134,6 +141,8 @@ details summary:hover { color:#fff; }
 .plan.bad { color:#fbb; background:#1d1414; border-color:#733; }
 .plan b { color:#cec; }
 .plan.bad b { color:#fcc; }
+.plan b.over { color:#fff; }
+.plan .muted { color:#888; }
 
 /* ---------------------------------------------------------------- tables */
 table { width:100%; border-collapse:collapse; font-size:12px; }
@@ -163,3 +172,26 @@ table td.num { text-align:right; font-family:ui-monospace,Consolas,monospace;
 #plot2 { flex:1; width:100%; min-height:160px; background:#0b0b0b;
          border:1px solid #262626; border-radius:6px; margin-top:8px; }
 #plot2[hidden] { display:none; }
+
+/* ---------------------------------------------------- modes, viewer, overlays */
+.viewbtn[aria-pressed="true"] { background:#1f3a2b; color:#dfd; border-color:#486; }
+button.small { padding:2px 7px; font-size:12px; }
+
+/* A stream started from the CLI: the page has no Roll mode any more, so it
+   says why DAQ and Scope cannot start rather than just greying them out. */
+.banner { display:flex; align-items:center; gap:10px; margin:6px 14px 0;
+          padding:6px 12px; border-radius:6px; font-size:12px;
+          background:#3a2e14; border:1px solid #7a5a20; color:#fd8; }
+
+.ovlist { display:flex; flex-direction:column; gap:3px; margin:4px 0; }
+.ovlist .ov { display:grid; grid-template-columns:auto 1fr auto; gap:8px;
+              align-items:center; padding:3px 4px; border-radius:4px;
+              font-size:12px; }
+.ovlist .ov:hover { background:#181818; }
+.ovlist .ov .key { width:18px; height:0; border-top:2px dashed; }
+.ovlist .ov .nm { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ovlist .empty { color:#666; font-size:12px; padding:2px 4px; }
+.picker { border:1px solid #2c2c2c; border-radius:6px; padding:6px;
+          margin-top:6px; background:#141414; }
+.picker .pickhead { display:flex; justify-content:space-between; align-items:center; }
+.filelist .frow .add { color:#9d9; font-size:11px; }

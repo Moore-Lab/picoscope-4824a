@@ -27,8 +27,11 @@ from picoscope_4824a.ps4000a import Channel, PicoError           # noqa: E402
 from picoscope_4824a.ps4000a import ThresholdDirection as D      # noqa: E402
 from picoscope_4824a.scope import (CaptureCancelled, TriggerConfig,  # noqa: E402
                                    classify_trigger)
+from picoscope_4824a import sweep as sweep_mod                   # noqa: E402
+from picoscope_4824a.scope import Capture                         # noqa: E402
 from picoscope_4824a.sim import SimScope                         # noqa: E402
-from picoscope_4824a.sweep import SweepConfig, envelope, measure  # noqa: E402
+from picoscope_4824a.sweep import (Sweep, SweepConfig, SweepSession,  # noqa: E402
+                                   envelope, measure)
 
 # The simulator's channel A: 100 Hz, 0.3 x full scale (1.5 V on ±5 V), plus
 # Gaussian noise of 0.2 % of full scale (10 mV).
@@ -277,8 +280,10 @@ def test_saved_sweep_measures_time_from_the_trigger(ctrl):
     wait_for(lambda: not ctrl.sweep.running)
     saved = ctrl.save_sweep(name="t", format="csv")
     assert saved["ok"], saved
-    data = np.loadtxt(saved["saved"], delimiter=",", skiprows=1)
+    # One '# key=value …' line of how it was taken, then the column names.
+    data = np.loadtxt(saved["saved"], delimiter=",", skiprows=2)
     with open(saved["saved"], encoding="utf-8") as fh:
+        assert fh.readline().startswith("# ")
         assert fh.readline().startswith("time_from_trigger_s,")
     at_zero = data[np.argmin(np.abs(data[:, 0])), 1]
     assert abs(data[:, 0]).min() < 1e-9
@@ -324,3 +329,202 @@ def test_invalid_settings_are_refused(bad):
 def test_unknown_settings_are_refused():
     with pytest.raises(TypeError):
         SweepConfig().updated(colour="red")
+
+
+# --------------------------------------------------------------------------
+# sweep geometry, warnings and the measurement cache
+# --------------------------------------------------------------------------
+
+#: The time/div values the page offers.
+PAGE_TIME_PER_DIV = [100e-9, 200e-9, 500e-9, 1e-6, 2e-6, 5e-6, 10e-6, 20e-6,
+                     50e-6, 100e-6, 200e-6, 500e-6, 1e-3, 2e-3, 5e-3, 10e-3,
+                     20e-3, 50e-3, 100e-3, 200e-3, 500e-3, 1.0]
+
+
+def sim_with(n_channels):
+    s = SimScope()
+    s.open()
+    for i, ch in enumerate(Channel):
+        s.set_channel(ch, i < n_channels)
+    return s
+
+
+def plan_for(scope, **settings):
+    sess = SweepSession(scope)
+    sess.configure(**settings)
+    return sess, sess._plan_for(sess.config, sess._gen)
+
+
+def dummy_sweep(scope, cfg, plan):
+    """A Sweep as the loop would publish it for *plan*, without capturing."""
+    active = scope.enabled_channels
+    n = plan.n_samples
+    cap = Capture(active, {c.label: np.zeros(n, np.int16) for c in active},
+                  {c.label: np.zeros(n, np.float32) for c in active},
+                  plan.interval_ns, n, {}, trigger_index=plan.pre_samples,
+                  triggered=True, wait_s=0.0, timebase=plan.timebase)
+    return Sweep(1, cap, cfg, plan, {c.label: 5.0 for c in active}, time.time())
+
+
+def test_plan_takes_the_nearer_timebase():
+    """m15: 100 µs/div at 65,536 samples got 40,000 at 40 MS/s, although
+    80,000 at 80 MS/s fit: "no faster than the target" alone, on 12.5 ns
+    steps. The faster neighbour is nearer the target, so it is taken."""
+    _, plan = plan_for(sim_with(1), time_per_div=1e-4, samples=65536)
+    assert plan.interval_ns == 12.5 and plan.timebase == 0
+    assert plan.n_samples - 1 == 80_000
+    # Never past the 5-8 channel ceiling, though that neighbour is nearer too.
+    _, plan = plan_for(sim_with(5), time_per_div=1e-4, samples=65536)
+    assert plan.interval_ns == 25.0 and plan.n_samples - 1 == 40_000
+
+
+@pytest.mark.parametrize("n_channels", [1, 8])
+@pytest.mark.parametrize("samples", [500, 2000, 65536, 100_000])
+def test_plan_stays_near_the_target_at_every_page_timebase(n_channels, samples):
+    scope = sim_with(n_channels)
+    ceiling = scope.max_sample_rate()
+    for tdiv in PAGE_TIME_PER_DIV:
+        _, plan = plan_for(scope, time_per_div=tdiv, samples=samples)
+        sweep_s = tdiv * 10
+        got = plan.n_samples - 1                      # intervals on screen
+        want = min(samples, ceiling * sweep_s)
+        assert 0.75 * want <= got <= 1.42 * samples, (tdiv, got, want)
+        assert 1e9 / plan.interval_ns <= ceiling * (1 + 1e-12), tdiv
+
+
+@pytest.mark.parametrize("n_channels", [1, 8])
+@pytest.mark.parametrize("tdiv", [1e-7, 1e-3])
+@pytest.mark.parametrize("position", [0.0, 50.0, 100.0])
+def test_trace_spans_the_full_screen(n_channels, tdiv, position):
+    """m24: n samples span (n - 1) dt, and the screen is n dt wide, so the
+    last dt of it never had data (a quarter division at 100 ns/div on 5-8
+    channels). The trigger still lands exactly on the position marker."""
+    scope = sim_with(n_channels)
+    sess, plan = plan_for(scope, time_per_div=tdiv, position=position)
+    d = dummy_sweep(scope, sess.config, plan).to_dict(max_points=900)
+    sweep_s = 10 * tdiv
+    assert abs((d["t_end_s"] - d["t_start_s"]) - sweep_s) < 1e-12
+    assert d["t_start_s"] == pytest.approx(-position / 100 * sweep_s, abs=1e-15)
+    assert d["trigger"]["index"] == plan.pre_samples
+    assert plan.to_dict()["capture_s"] == pytest.approx(sweep_s, rel=1e-12)
+
+
+@pytest.mark.parametrize("n_channels, tdiv, samples", [
+    (8, 1e-7, 2000),          # 40 intervals: most whole percents fall between
+    (1, 1e-7, 2000),          # 80
+    (1, 2e-6, 500),           # 37.5 ns: 533.3 intervals, not a whole number
+    (1, 1e-3, 2000),
+])
+def test_the_trace_reaches_both_edges_at_every_whole_percent(n_channels, tdiv,
+                                                             samples):
+    """m24 residual: with the count rounded to the screen and pre to the
+    nearest sample, a position between samples left up to half a sample of
+    one edge blank (9 px of 900 at 100 ns/div on 8 channels, position 94 %).
+    Each edge now rounds outwards: the trace reaches it, overshoots by under
+    a sample (the page clips that), and the trigger stays at t = 0."""
+    scope = sim_with(n_channels)
+    sweep_s = 10 * tdiv
+    for pos in range(0, 101):
+        sess, plan = plan_for(scope, time_per_div=tdiv, samples=samples,
+                              position=pos)
+        d = dummy_sweep(scope, sess.config, plan).to_dict(max_points=900)
+        dt = d["interval_s"]
+        left, right = -pos / 100 * sweep_s, (1 - pos / 100) * sweep_s
+        eps = sweep_s * 1e-9
+        assert left - dt < d["t_start_s"] <= left + eps, pos
+        assert right - eps <= d["t_end_s"] < right + dt, pos
+        assert d["t_start_s"] + d["trigger"]["index"] * dt == pytest.approx(
+            0.0, abs=eps)
+        assert plan.to_dict()["capture_s"] == sweep_s
+
+
+def test_a_triggered_sweep_fills_the_screen_with_the_trigger_on_the_marker(ctrl):
+    ctrl.start_sweep(mode="normal", level=0.5, time_per_div=1e-3, position=37)
+    wait_for(lambda: ctrl.sweep.latest() is not None)
+    sw = ctrl.sweep.latest()
+    d = sw.to_dict(max_points=200)
+    dt = d["interval_s"]
+    assert abs(d["t_start_s"] + 0.37 * 10e-3) <= dt / 2
+    assert abs(d["t_end_s"] - d["t_start_s"] - 10e-3) <= dt / 2
+    assert abs(float(sw.capture.volts["A"][sw.trigger_index]) - 0.5) < NOISE_TOLERANCE_V
+
+
+@pytest.mark.parametrize("direction", ["RISING", "FALLING", "ABOVE", "BELOW"])
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_level_warning_follows_the_direction(direction, sign):
+    """m22: ABOVE at or below -range, and BELOW at or above +range, hold all
+    the time and fire every sweep; the warning said they could never fire."""
+    sess = SweepSession(sim_with(1))
+    sess.configure(level=sign * 5.0, direction=direction)
+    warnings = " | ".join(sess.state()["warnings"])
+    always = (direction, sign) in (("ABOVE", -1), ("BELOW", 1))
+    if always:
+        assert "always met" in warnings and "never" not in warnings
+    else:
+        assert "can never fire" in warnings and "always" not in warnings
+
+
+def test_no_level_warning_inside_the_range():
+    sess = SweepSession(sim_with(1))
+    sess.configure(level=4.9, direction="BELOW")
+    assert sess.state()["warnings"] == []
+
+
+def test_few_samples_warning_names_the_samples_setting(ctrl):
+    """n1: with samples=10 at 1 ms/div the scope runs at 1 kS/s, and the
+    warning blamed the 80 MS/s ceiling."""
+    ctrl.start_sweep(mode="none", time_per_div=1e-3, samples=10)
+    wait_for(lambda: ctrl.sweep.state()["plan"] is not None)
+    warnings = ctrl.sweep.state()["warnings"]
+    assert any("samples is set to 10" in w for w in warnings), warnings
+    assert not any("tops out" in w for w in warnings), warnings
+
+
+def test_few_samples_warning_names_the_ceiling_when_it_binds(ctrl):
+    ctrl.start_sweep(mode="none", time_per_div=1e-8, samples=2000)
+    wait_for(lambda: ctrl.sweep.state()["plan"] is not None)
+    warnings = ctrl.sweep.state()["warnings"]
+    assert any("tops out at 80 MS/s" in w for w in warnings), warnings
+    assert not any("samples is set to" in w for w in warnings), warnings
+
+
+def test_few_samples_warning_names_the_timebase_step():
+    """At 100 ns/div the counts on offer are 40 and 80 intervals, so 56
+    samples gets 40. The warning said "samples is set to 56", as if the
+    setting were under 50."""
+    sess, plan = plan_for(sim_with(1), time_per_div=1e-7, samples=56)
+    warnings = sess._warnings(sess.config, plan.to_dict())
+    assert any("timebases step in 12.5 ns" in w for w in warnings), warnings
+    assert not any("samples is set to" in w or "tops out" in w
+                   for w in warnings), warnings
+
+
+def test_concurrent_viewers_share_one_measurement_pass(monkeypatch):
+    """m33: the lazy cache was unlocked, so N viewers polling one sweep each
+    ran a full measure pass over every channel."""
+    calls = []
+    real = sweep_mod.measure
+
+    def slow_measure(*args):
+        calls.append(1)
+        time.sleep(0.05)                 # long enough for every thread to arrive
+        return real(*args)
+
+    monkeypatch.setattr(sweep_mod, "measure", slow_measure)
+    scope = sim_with(2)
+    sess, plan = plan_for(scope, time_per_div=1e-3)
+    sweep = dummy_sweep(scope, sess.config, plan)
+    barrier = threading.Barrier(4)
+    out = []
+
+    def viewer():
+        barrier.wait()
+        out.append(sweep.to_dict(max_points=100)["measurements"])
+
+    threads = [threading.Thread(target=viewer) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5.0)
+    assert len(out) == 4 and all(m == out[0] for m in out)
+    assert len(calls) == 2                       # once per channel

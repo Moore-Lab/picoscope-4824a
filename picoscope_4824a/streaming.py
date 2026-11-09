@@ -41,7 +41,7 @@ import ctypes
 import platform
 import threading
 from dataclasses import dataclass, field
-from time import perf_counter, time as unix_time
+from time import perf_counter, sleep, time as unix_time
 from typing import Callable, Optional
 
 import numpy as np
@@ -49,6 +49,7 @@ import numpy as np
 from . import ps4000a as ps
 from .ps4000a import Channel, RatioMode
 from .scope import PicoScope4824A
+from .spectra import MAX_PLOT_POINTS
 
 #: A sink receives one chunk: ``(chunk, chunk_index, t_host)``. It runs on the
 #: acquisition thread and must be cheap (append/enqueue) — it must never block.
@@ -237,6 +238,9 @@ class RollingTrace:
 
     def snapshot(self, max_points: int = 1000) -> dict:
         """Oldest-to-newest view of the window, decimated to *max_points* bins."""
+        # Held to MAX_PLOT_POINTS: a long window at a high bin rate holds
+        # millions of bins, and this re-bins in Python, one group at a time.
+        max_points = max(1, min(int(max_points), MAX_PLOT_POINTS))
         if not self._filled:
             return {"min": [], "max": [], "mean": [], "bin_rate_hz": self.bin_rate_hz}
         if self._filled < self.n_bins:
@@ -327,6 +331,14 @@ class StreamSession:
         return self._running
 
     @property
+    def active(self) -> bool:
+        """True while the thread is alive, stopping or not: after a stop that
+        timed out it can still be inside the driver, so nothing else may use
+        the device until this goes False (as AcquisitionLoop.active)."""
+        thread = self._thread
+        return thread is not None and thread.is_alive()
+
+    @property
     def channels(self) -> list[Channel]:
         return list(self._channels)
 
@@ -408,19 +420,25 @@ class StreamSession:
         returns promptly.
         """
         with self._lock:
-            if not self._running:
+            thread = self._thread
+            # A thread an earlier stop left behind is waited for again.
+            if not self._running and (thread is None or not thread.is_alive()):
                 return True
             self._stopping.set()
             try:
                 self._scope.stop()
             except Exception:
                 pass
-            thread, self._thread = self._thread, None
             self._running = False
         clean = True
-        if thread is not None:
+        if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=timeout_s)
             clean = not thread.is_alive()
+        # Forgotten only once it has exited: one still inside the driver must
+        # keep refusing every other start (see active).
+        with self._lock:
+            if clean and self._thread is thread:
+                self._thread = None
         self.stats.running = False
         return clean
 
@@ -497,8 +515,11 @@ class StreamSession:
                         self.stats.measured_rate_hz = (
                             self.stats.steady_samples / self.stats.steady_elapsed_s)
                 # The driver hands over data in overview-buffer-sized batches;
-                # polling faster than they arrive just burns CPU.
-                self._stopping.wait(0.001)
+                # polling faster than they arrive just burns CPU. time.sleep,
+                # not Event.wait: on Windows a 1 ms Event.wait sleeps ~10-15
+                # ms, which paced this loop near 100 Hz rather than ~1 kHz.
+                # The loop checks _stopping every turn anyway.
+                sleep(0.001)
         except Exception as exc:
             self.stats.last_error = f"{type(exc).__name__}: {exc}"
         finally:
@@ -520,7 +541,8 @@ class StreamSession:
             trace = self._traces.get(label)
             if trace is None:
                 continue
-            rng = self._scope.channels[Channel[label]].voltage_range
+            cfg = self._scope.channels[Channel[label]]
+            rng, off = cfg.voltage_range, cfg.analogue_offset
             carried = self._residual.get(label) or {}
 
             def _splice(new: np.ndarray, key: str) -> np.ndarray:
@@ -533,9 +555,9 @@ class StreamSession:
 
             if n_bins:
                 block = hi[:n_bins * per_bin].reshape(n_bins, per_bin)
-                maxs = ps.adc_to_volts(block.max(axis=1).astype(np.float32), rng)
-                means = ps.adc_to_volts(block.mean(axis=1, dtype=np.float32), rng)
-                mins = ps.adc_to_volts(block.min(axis=1).astype(np.float32), rng)
+                maxs = ps.adc_to_volts(block.max(axis=1).astype(np.float32), rng, off)
+                means = ps.adc_to_volts(block.mean(axis=1, dtype=np.float32), rng, off)
+                mins = ps.adc_to_volts(block.min(axis=1).astype(np.float32), rng, off)
 
             if chunk.aggregated and label in chunk.data_min:
                 # The driver already reduced each bin to a min and a max; the
@@ -545,14 +567,14 @@ class StreamSession:
                 if n_bins:
                     mins = ps.adc_to_volts(
                         lo[:n_bins * per_bin].reshape(n_bins, per_bin)
-                        .min(axis=1).astype(np.float32), rng)
+                        .min(axis=1).astype(np.float32), rng, off)
 
             if n_bins:
                 trace.add_bins(mins, maxs, means)
             self._residual[label] = residual
 
             if counts.size:
-                volts = ps.adc_to_volts(counts.astype(np.float32), rng)
+                volts = ps.adc_to_volts(counts.astype(np.float32), rng, off)
                 self._latest[label] = {
                     "min": float(volts.min()), "max": float(volts.max()),
                     "mean": float(volts.mean()),

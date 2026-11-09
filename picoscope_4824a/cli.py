@@ -97,9 +97,26 @@ def _parse_bool(value: str) -> bool:
     raise argparse.ArgumentTypeError(f"expected true or false, got {value!r}")
 
 
+class _Parser(argparse.ArgumentParser):
+    """argparse, except that under --json a usage error (a mistyped flag, a
+    bad number, choice or bool) is one JSON document on stdout like every
+    other error, not usage prose on stderr. Still exit code 2. Subparsers are
+    made of this class too."""
+
+    json_errors = False                    # set by main() from its argv
+
+    def error(self, message: str):
+        if _Parser.json_errors:
+            print(json.dumps({"ok": False, "error": message,
+                              "error_type": "UsageError",
+                              "usage": self.format_usage().strip()}, indent=2))
+            sys.exit(EXIT_USAGE)
+        super().error(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The whole CLI, rendered from the registry."""
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="pico",
         description="Control a PicoScope 4824A. Every command accepts --json.",
         epilog="Run 'pico describe --json' for the full machine-readable "
@@ -215,10 +232,21 @@ def _call_server(url: str, cmd: Command, params: dict) -> dict:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         try:
-            return json.loads(exc.read().decode("utf-8"))
+            doc = json.loads(exc.read().decode("utf-8"))
         except Exception:
-            return {"ok": False, "error": f"HTTP {exc.code}",
-                    "error_type": "HTTPError"}
+            doc = None
+        if isinstance(doc, dict) and "ok" in doc:
+            return doc
+        # Not one of ours: the router's own {"detail": ...}. A 404 there is
+        # a server from before this command (the panel can run an older
+        # copy), which 'error: failed' did not say.
+        detail = doc.get("detail") if isinstance(doc, dict) else None
+        error = f"HTTP {exc.code}" + (f": {detail}" if detail else "")
+        if exc.code == 404:
+            error += (f" — this server has no '{cmd.name}' command; it may be "
+                      "running an older copy of this package")
+        return {"ok": False, "error": error, "error_type": "HTTPError",
+                "command": cmd.name}
     except Exception as exc:
         return {"ok": False, "error": f"cannot reach {endpoint}: {exc}",
                 "error_type": "ConnectionError"}
@@ -239,7 +267,8 @@ def _call_local(cmd: Command, params: dict, serial: Optional[str],
                 return opened
         handler = getattr(controller, cmd.handler)
         result = handler(**params)
-        held = {"stream-start": "stream", "sweep-start": "scope"}.get(cmd.name)
+        held = {"stream-start": "stream", "sweep-start": "scope",
+                "sweep-run": "scope"}.get(cmd.name)
         if held and result.get("ok"):
             result["warning"] = (
                 f"started in --local mode: the {held} stops when this command "
@@ -321,6 +350,7 @@ def _fmt(value: Any) -> str:
 
 def main(argv: Optional[list] = None) -> int:
     parser = build_parser()
+    _Parser.json_errors = "--json" in (sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(argv)
 
     if not args.command:

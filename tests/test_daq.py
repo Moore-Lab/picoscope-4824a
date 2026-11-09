@@ -77,6 +77,20 @@ def test_record_length_is_a_power_of_two():
     assert cfg.requested_duration_s == pytest.approx(104.8576)
 
 
+def test_the_default_record_is_two_to_the_sixteen():
+    """2^16 everywhere a run can start from: the config, the CLI/HTTP
+    parameter, and the page's own field."""
+    from picoscope_4824a import registry
+    assert DaqConfig().n_bits == 16 and DaqConfig().n_samples == 65_536
+    bits = [p for c in registry.COMMANDS if c.name in ("daq-start", "daq-plan")
+            for p in c.params if p.name == "bits"]
+    assert bits and all(p.default == 16 for p in bits)
+    page = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "picoscope_4824a", "static", "index.html")
+    with open(page, encoding="utf-8") as fh:
+        assert 'id="d-bits" type="number" value="16"' in fh.read()
+
+
 # --- planning --------------------------------------------------------------
 
 def test_the_plan_reports_the_rate_that_will_be_written(ctrl):
@@ -194,6 +208,21 @@ def test_the_preview_carries_the_waveform_the_spectrum_and_the_average(ctrl):
     assert ctrl.daq_preview(since=pv["id"])["preview"] is None
 
 
+def test_a_new_runs_first_file_is_newer_than_the_last_runs_last(ctrl):
+    """The page and the dashboard both poll 'newer than the id I last saw'.
+    With the file index as the id, a 1-file run after a 3-file run never
+    showed: its file 0 was not newer than the old run's file 2."""
+    run_once(ctrl, files=3, name="long")
+    seen = ctrl.daq_preview()["preview"]
+    assert seen["file"] == "long_2.h5" and seen["index"] == 2
+    run_once(ctrl, files=1, name="short")
+    pv = ctrl.daq_preview(since=seen["id"])["preview"]
+    assert pv is not None, "the new run's acquisition was hidden"
+    assert pv["file"] == "short_0.h5" and pv["index"] == 0
+    assert pv["id"] > seen["id"]
+    assert ctrl.daq_status()["daq"]["last_id"] == pv["id"]
+
+
 def test_a_normal_trigger_waits_and_writes_nothing(ctrl):
     """3 V never crosses the simulator's 1.5 V tone."""
     assert ctrl.start_daq(bits=12, rate=50_000.0, files=1, name="wait",
@@ -308,3 +337,13 @@ def test_a_band_pass_needs_both_corners(ctrl):
     assert not half["ok"] and "both" in half["error"]
     whole = ctrl.file_waveform(paths=rel, f_low=10.0, f_high=1000.0, max_points=100)
     assert whole["ok"]
+
+
+def test_a_rate_past_the_slowest_timebase_is_an_error_not_a_wrong_fsamp(ctrl):
+    """Below 0.0186 Hz the timebase no longer fits the driver's uint32. The
+    simulator planned it anyway, and the device wrapped it to a faster one,
+    so a file would have recorded the wrong rate. Both refuse it now."""
+    pr = ctrl.plan_daq(bits=2, rate=0.01, files=1)["projection"]
+    assert "plan" not in pr
+    assert "slowest" in pr["error"]
+    assert ctrl.plan_daq(bits=2, rate=0.02, files=1)["projection"]["plan"]

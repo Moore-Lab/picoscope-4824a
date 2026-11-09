@@ -67,6 +67,17 @@ class AcquisitionLoop:
         return (thread is not None and thread.is_alive()
                 and not self._stopping.is_set())
 
+    @property
+    def active(self) -> bool:
+        """True while the thread is alive, stopping or not.
+
+        After a stop that timed out the thread can still be inside a driver
+        call (one large block takes seconds to cross USB 2.0), so nothing else
+        may use the device until this goes False. ``running`` is for display.
+        """
+        thread = self._thread
+        return thread is not None and thread.is_alive()
+
     # --- lifecycle --------------------------------------------------------
 
     def _start_thread(self) -> None:
@@ -87,6 +98,7 @@ class AcquisitionLoop:
                 return True
             if not self._stopping.is_set():
                 self._stopped_reason = reason
+                self._on_stop()
             self._stopping.set()
             self._interrupt.set()
         if thread is threading.current_thread():
@@ -103,19 +115,56 @@ class AcquisitionLoop:
         capture is released so the call does not queue behind a trigger that
         may never come. Otherwise *fn* runs in the caller. Exceptions propagate.
         """
-        with self._lock:
-            queued = (self._accepting
-                      and self._thread is not None
-                      and self._thread is not threading.current_thread())
-            if queued:
-                call = _PendingCall(fn)
-                self._calls.append(call)
-                self._interrupt.set()
-        if not queued:
+        call = self.submit(fn)
+        if call is None:
             return fn()
+        return self.result_of(call, timeout_s)
+
+    def submit(self, fn: Callable[[], Any]) -> Optional[_PendingCall]:
+        """Queue *fn* for the loop thread, releasing a waiting capture.
+
+        None when no loop is running to take it: the caller runs it itself.
+        """
+        with self._lock:
+            if not (self._accepting
+                    and self._thread is not None
+                    and self._thread is not threading.current_thread()):
+                return None
+            call = _PendingCall(fn)
+            self._calls.append(call)
+            self._interrupt.set()
+            return call
+
+    def submit_while_failing(self, fn: Callable[[], Any]) -> Optional[_PendingCall]:
+        """:meth:`submit`, but only while the loop is in its error phase.
+
+        It is between captures then, retrying, so the call costs it none.
+        Checked and queued under one lock: the loop leaves that phase under
+        it before its next capture. None otherwise.
+        """
+        with self._lock:
+            return self.submit(fn) if self._failing() else None
+
+    def result_of(self, call: _PendingCall, timeout_s: float = 10.0,
+                  grace_s: float = 1.0) -> Any:
+        """Wait for a :meth:`submit`-ted call and return its result.
+
+        One the loop has already started gets *grace_s* more to finish.
+        """
         if not call.done.wait(timeout_s):
-            raise TimeoutError(f"the scope did not reach a safe point within "
-                               f"{timeout_s:g} s to apply the change")
+            # Left queued, it would still run whenever the loop got there — a
+            # generator turning on long after its caller was told it failed.
+            with self._lock:
+                if call in self._calls:
+                    self._calls.remove(call)
+                    raise TimeoutError(
+                        f"the scope did not reach a safe point within "
+                        f"{timeout_s:g} s — the change was NOT applied")
+            # Already taken off the queue: it is running now. Give it a moment.
+            if not call.done.wait(grace_s):
+                raise TimeoutError(
+                    f"the change did not finish within {timeout_s + grace_s:g} s "
+                    "— outcome unknown, it may still apply")
         if call.error is not None:
             raise call.error
         return call.result
@@ -166,8 +215,17 @@ class AcquisitionLoop:
         """The loop body. Subclasses implement it over :meth:`iterations`."""
         raise NotImplementedError
 
+    def _on_stop(self) -> None:
+        """Bookkeeping as a stop is first asked for, under the lock: from here
+        on the loop no longer counts as running. Optional."""
+
     def _on_exit(self) -> None:
         """Bookkeeping as the thread leaves, under the lock. Optional."""
+
+    def _failing(self) -> bool:
+        """Whether the loop is in its error phase, pausing between retries.
+        Under the lock. Optional."""
+        return False
 
     def _thread_main(self) -> None:
         try:
@@ -180,14 +238,19 @@ class AcquisitionLoop:
                 self._stopped_reason = f"acquisition loop failed: {exc}"
             raise
         finally:
-            with self._lock:
-                self._accepting = False
-                pending, self._calls = self._calls, []
-                try:
-                    self._on_exit()
-                except Exception:
-                    pass
             # The device is idle now, so anything still queued runs here
-            # rather than leaving its caller to time out.
-            for call in pending:
-                call.run()
+            # rather than leaving its caller to time out. Stop taking calls
+            # only once none are left: one turned away while the last still
+            # ran here would run in its caller, beside them.
+            while True:
+                with self._lock:
+                    pending, self._calls = self._calls, []
+                    if not pending:
+                        self._accepting = False
+                        try:
+                            self._on_exit()
+                        except Exception:
+                            pass
+                        break
+                for call in pending:
+                    call.run()

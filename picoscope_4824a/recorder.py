@@ -16,9 +16,10 @@ Two decisions worth explaining.
 
 **Why int16 on disk, not volts.** The ADC gives 12-bit counts left-aligned in
 an int16. Converting to float32 on the way to disk doubles the file for no
-information gained. The range is stored as an attribute instead, so
-``volts = counts * range_volts / 32767`` reconstructs exactly. Halving the
-byte rate halves the odds of the writer falling behind.
+information gained. The range and analogue offset are stored as attributes
+instead, so ``volts = counts * range_volts / 32767 - analogue_offset_volts``
+reconstructs exactly. Halving the byte rate halves the odds of the writer
+falling behind.
 
 **Why HDF5 by default.** A long run is one growing, chunked, self-describing
 dataset per channel: readable by any analysis tool, resumable, and it survives
@@ -116,6 +117,8 @@ class RecorderStats:
     queue_peak: int = 0
     stopped_reason: Optional[str] = None
     last_error: Optional[str] = None
+    #: label -> driver batches that flagged the channel over its range
+    overflow_chunks: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -132,6 +135,7 @@ class RecorderStats:
             "queue_peak": self.queue_peak,
             "stopped_reason": self.stopped_reason,
             "last_error": self.last_error,
+            "overflow_chunks": dict(self.overflow_chunks),
         }
 
 
@@ -158,6 +162,7 @@ class StreamRecorder:
         self.directory = directory or default_recordings_dir()
         self.fmt = fmt
         self.compression = compression
+        self._queue_chunks = queue_chunks
         self._queue: queue.Queue = queue.Queue(maxsize=queue_chunks)
         self._thread: Optional[threading.Thread] = None
         self._stopping = threading.Event()
@@ -223,8 +228,13 @@ class StreamRecorder:
                                 for c in channels},
                 "coupling": {c.label: self._scope.channels[c].coupling.name
                              for c in channels},
+                # The ADC sees the input plus this, so the counts carry it.
+                "analogue_offset_volts": {
+                    c.label: self._scope.channels[c].analogue_offset
+                    for c in channels},
                 "max_adc": ps.MAX_ADC,
-                "volts_formula": "volts = counts * range_volts / max_adc",
+                "volts_formula": ("volts = counts * range_volts / max_adc "
+                                  "- analogue_offset_volts"),
                 "stream": config.to_dict(len(channels)),
                 "actual_interval_ns": self._session.actual_interval_ns,
                 "aggregated": config.downsample_mode is ps.RatioMode.AGGREGATE,
@@ -242,19 +252,23 @@ class StreamRecorder:
                                           aggregated=meta["aggregated"])
             self._writer.open()
 
-            while not self._queue.empty():          # discard anything stale
-                try:
-                    self._queue.get_nowait()
-                except queue.Empty:
-                    break
+            # Each run has its own queue, stop flag and stats, handed to its
+            # thread with its writer: a thread that outlived a timed-out stop()
+            # then finishes its own run and never touches this one.
+            self._queue = queue.Queue(maxsize=self._queue_chunks)
+            self._stopping = threading.Event()
 
             self._max_seconds = float(max_seconds or 0.0)
             self._t0 = perf_counter()
+            # The writer counts over-range batches as it appends them; the
+            # stats show its tally.
             self.stats = RecorderStats(recording=True, path=path,
-                                       started_at=unix_time())
-            self._stopping.clear()
-            self._thread = threading.Thread(target=self._write_loop,
-                                            name="ps4000a-recorder", daemon=True)
+                                       started_at=unix_time(),
+                                       overflow_chunks=self._writer.overflow_chunks)
+            self._thread = threading.Thread(
+                target=self._write_loop, name="ps4000a-recorder", daemon=True,
+                args=(self._writer, self.stats, self._queue, self._stopping,
+                      self._t0, self._max_seconds))
             self._thread.start()
 
             return {"path": path, "projection": projection,
@@ -271,13 +285,7 @@ class StreamRecorder:
         if thread is not None:
             thread.join(timeout=timeout_s)
         with self._lock:
-            if self._writer is not None:
-                try:
-                    self.stats.bytes_written = self._writer.close(
-                        self.stats.samples_per_channel)
-                except Exception as exc:
-                    self.stats.last_error = f"close: {type(exc).__name__}: {exc}"
-                self._writer = None
+            self._close_writer()          # the thread closes it unless it hung
             self.stats.recording = False
             if self.stats.stopped_reason is None:
                 self.stats.stopped_reason = "stopped"
@@ -306,53 +314,92 @@ class StreamRecorder:
 
     # --- writer thread ----------------------------------------------------
 
-    def _write_loop(self) -> None:
+    def _write_loop(self, writer, stats: RecorderStats, chunks: queue.Queue,
+                    stopping: threading.Event, t0: float,
+                    max_seconds: float) -> None:
+        # All of it this run's own (see start()): if stop() gave up waiting
+        # and a new run began, this thread writes only into its own file and
+        # stats, and takes no chunk of the new run's.
         checked_at = 0.0
         while True:
             try:
-                chunk = self._queue.get(timeout=0.2)
+                chunk = chunks.get(timeout=0.2)
             except queue.Empty:
-                if self._stopping.is_set():
+                if stopping.is_set():
+                    break
+                if self._stream_ended():
+                    # The stream gave up by itself (the driver stopped
+                    # answering) and nothing called stop(): end here, or the
+                    # file stays open and recording-status reads "recording"
+                    # with nothing coming in, until the next stream command.
+                    err = getattr(getattr(self._session, "stats", None),
+                                  "last_error", None)
+                    stats.stopped_reason = ("the stream stopped by itself"
+                                            + (f": {err}" if err else ""))
                     break
                 continue
 
             try:
-                self._writer.append(chunk)
-                self.stats.chunks_written += 1
-                self.stats.samples_per_channel += chunk.n_samples
+                writer.append(chunk)
+                stats.chunks_written += 1
+                stats.samples_per_channel += chunk.n_samples
             except Exception as exc:
-                self.stats.last_error = f"write: {type(exc).__name__}: {exc}"
-                self.stats.stopped_reason = f"write failed: {exc}"
+                stats.last_error = f"write: {type(exc).__name__}: {exc}"
+                stats.stopped_reason = f"write failed: {exc}"
                 break
 
-            self.stats.elapsed_s = perf_counter() - self._t0
-            self.stats.queue_depth = self._queue.qsize()
+            stats.elapsed_s = perf_counter() - t0
+            stats.queue_depth = chunks.qsize()
 
-            if self._max_seconds and self.stats.elapsed_s >= self._max_seconds:
-                self.stats.stopped_reason = "duration reached"
+            if max_seconds and stats.elapsed_s >= max_seconds:
+                stats.stopped_reason = "duration reached"
                 break
 
             # Checking free space is a syscall; once a second is plenty.
-            if self.stats.elapsed_s - checked_at > 1.0:
-                checked_at = self.stats.elapsed_s
+            if stats.elapsed_s - checked_at > 1.0:
+                checked_at = stats.elapsed_s
                 if free_bytes(self.directory) < MIN_FREE_BYTES:
-                    self.stats.stopped_reason = (
+                    stats.stopped_reason = (
                         f"stopped: less than {MIN_FREE_BYTES / 1e9:.0f} GB free")
                     break
 
         # Drain whatever is still queued so a clean stop keeps every sample.
         while True:
             try:
-                chunk = self._queue.get_nowait()
+                chunk = chunks.get_nowait()
             except queue.Empty:
                 break
             try:
-                self._writer.append(chunk)
-                self.stats.chunks_written += 1
-                self.stats.samples_per_channel += chunk.n_samples
+                writer.append(chunk)
+                stats.chunks_written += 1
+                stats.samples_per_channel += chunk.n_samples
             except Exception:
                 break
-        self.stats.recording = False
+        # Finished here, so a run that ends itself (duration, disk, a write
+        # error) is closed as one stopped by hand is: nothing else closes it,
+        # because stop() is only called while recording.
+        with self._lock:
+            if self._writer is writer:
+                self._close_writer()
+                stats.recording = False
+
+    def _stream_ended(self) -> bool:
+        """True once the stream this records has stopped. Every stop by
+        hand stops the recorder first, so this is a stream that ended itself.
+        A session with no running flag (fed by hand) never ends."""
+        return getattr(self._session, "running", True) is False
+
+    def _close_writer(self) -> None:
+        if self._writer is not None:
+            try:
+                self.stats.bytes_written = self._writer.close(
+                    self.stats.samples_per_channel)
+            except Exception as exc:
+                # After a failed write, keep that error: it is the cause.
+                msg = f"close: {type(exc).__name__}: {exc}"
+                last = self.stats.last_error
+                self.stats.last_error = f"{last}; {msg}" if last else msg
+            self._writer = None
 
     # --- helpers ----------------------------------------------------------
 
@@ -373,6 +420,20 @@ class StreamRecorder:
 # Writers
 # --------------------------------------------------------------------------
 
+def _note_overflow(counts: dict, word: int) -> list:
+    """Count one batch's over-range bits into *counts* (label -> batches) and
+    return the labels flagged for the first time. Bit n is channel n, as the
+    driver's streaming callback sets them."""
+    first = []
+    if word:
+        for label in counts:
+            if word & (1 << int(ps.Channel[label])):
+                if not counts[label]:
+                    first.append(label)
+                counts[label] += 1
+    return first
+
+
 class _Hdf5Writer:
     """One resizable, chunked int16 dataset per channel, plus a metadata group.
 
@@ -383,8 +444,9 @@ class _Hdf5Writer:
         /A_min                 int16 [n]        per-bin minima, AGGREGATE only
         /B ...
 
-    Every dataset carries ``range_volts`` and ``max_adc`` attributes, so a
-    reader needs nothing but the file to recover volts.
+    Every dataset carries ``range_volts``, ``analogue_offset_volts`` and
+    ``max_adc`` attributes, so a reader needs nothing but the file to recover
+    volts.
     """
 
     #: Rows per HDF5 chunk. Big enough that appends are cheap, small enough
@@ -401,6 +463,7 @@ class _Hdf5Writer:
         self._f = None
         self._sets: dict[str, object] = {}
         self._n = 0
+        self.overflow_chunks = {label: 0 for label in labels}
 
     def open(self) -> None:
         import h5py                                # imported late: optional dep
@@ -421,9 +484,14 @@ class _Hdf5Writer:
             for name in names:
                 ds = self._f.create_dataset(name, shape=(0,), **kwargs)
                 ds.attrs["range_volts"] = self.meta["range_volts"][label]
+                ds.attrs["analogue_offset_volts"] = \
+                    self.meta["analogue_offset_volts"][label]
                 ds.attrs["max_adc"] = ps.MAX_ADC
                 ds.attrs["coupling"] = self.meta["coupling"][label]
                 ds.attrs["units"] = "adc_counts"
+                # Turned True by the first batch the driver flags over range,
+                # as it is written: a run cut short need not reach close().
+                ds.attrs["overflow"] = False
                 self._sets[name] = ds
 
     def append(self, chunk: StreamChunk) -> None:
@@ -440,12 +508,19 @@ class _Hdf5Writer:
                 ds_min.resize((new_len,))
                 ds_min[self._n:new_len] = chunk.data_min[label][:n]
         self._n = new_len
+        for label in _note_overflow(self.overflow_chunks, chunk.overflow):
+            for name in (label, f"{label}_min"):
+                if name in self._sets:
+                    self._sets[name].attrs["overflow"] = True
 
     def close(self, total_samples: int) -> int:
         if self._f is None:
             return 0
         try:
             self._f["meta"].attrs["samples_per_channel"] = self._n
+            for name, ds in self._sets.items():
+                label = name[:-4] if name.endswith("_min") else name
+                ds.attrs["overflow_chunks"] = self.overflow_chunks[label]
             self._f["meta"].attrs["ended_at"] = unix_time()
             self._f["meta"].attrs["ended_iso"] = datetime.now().isoformat(
                 timespec="seconds")
@@ -479,6 +554,11 @@ class _RawWriter:
         self.aggregated = aggregated
         self._f = None
         self._n = 0
+        self.overflow_chunks = {label: 0 for label in labels}
+        # As the HDF5 writer's attribute: the sidecar says True from the first
+        # flagged batch, so a recording that never reaches close() still does.
+        # The counts go in at close; until then they are unknown, not zero.
+        self.meta["overflow"] = {label: False for label in labels}
 
     def open(self) -> None:
         self._f = open(self.path, "wb", buffering=1024 * 1024)
@@ -486,9 +566,23 @@ class _RawWriter:
             "interleaved int16 little-endian, column order: "
             + ", ".join(self._columns()))
         self.meta["columns"] = self._columns()
-        with open(os.path.splitext(self.path)[0] + ".json", "w",
-                  encoding="utf-8") as fh:
+        self._write_sidecar()
+
+    def _write_sidecar(self) -> None:
+        # Written aside and swapped in, so a crash mid-write never leaves a
+        # half sidecar: it holds what the .bin's counts need (range_volts,
+        # columns, max_adc).
+        path = os.path.splitext(self.path)[0] + ".json"
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(self.meta, fh, indent=2, default=str)
+        try:
+            os.replace(tmp, path)
+        except PermissionError:
+            # Windows refuses while someone has it open: write it in place.
+            os.remove(tmp)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(self.meta, fh, indent=2, default=str)
 
     def _columns(self) -> list[str]:
         cols: list[str] = []
@@ -510,6 +604,14 @@ class _RawWriter:
         block = np.stack(parts, axis=1).astype("<i2", copy=False)
         block.tofile(self._f)
         self._n += n
+        first = _note_overflow(self.overflow_chunks, chunk.overflow)
+        if first:
+            for label in first:
+                self.meta["overflow"][label] = True
+            try:
+                self._write_sidecar()
+            except OSError:
+                pass        # never stop a recording over its sidecar; close() writes it
 
     def close(self, total_samples: int) -> int:
         if self._f is not None:
@@ -518,9 +620,8 @@ class _RawWriter:
             self._f = None
         self.meta["samples_per_channel"] = self._n
         self.meta["ended_at"] = unix_time()
-        with open(os.path.splitext(self.path)[0] + ".json", "w",
-                  encoding="utf-8") as fh:
-            json.dump(self.meta, fh, indent=2, default=str)
+        self.meta["overflow_chunks"] = dict(self.overflow_chunks)
+        self._write_sidecar()
         try:
             return os.path.getsize(self.path)
         except OSError:

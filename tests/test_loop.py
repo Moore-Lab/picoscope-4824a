@@ -167,3 +167,89 @@ def test_a_crash_in_the_body_still_closes_the_loop_down():
     # Accepting work after the thread is gone would hang the caller until its
     # timeout; it has to fall back to running inline.
     assert lp.run_on_loop(lambda: "inline", timeout_s=0.5) == "inline"
+
+
+def test_a_timed_out_call_is_not_applied_later(loop):
+    """Told it failed, the caller must be able to rely on that: a change left
+    queued would still land whenever the loop got there — a generator turning
+    on long after its command came back with an error."""
+    loop.start()
+    time.sleep(0.05)
+    slow = threading.Thread(
+        target=lambda: loop.run_on_loop(lambda: time.sleep(0.4), timeout_s=2.0),
+        daemon=True)
+    slow.start()
+    time.sleep(0.05)                          # the loop is now inside it
+    marker = []
+    with pytest.raises(TimeoutError) as timed_out:
+        loop.run_on_loop(lambda: marker.append(1), timeout_s=0.1)
+    slow.join(timeout=2.0)
+    time.sleep(0.3)
+    assert marker == []                       # it did not land after all
+    assert "NOT applied" in str(timed_out.value)
+    assert loop.running
+
+
+def wait_until(predicate, timeout=2.0):
+    end = time.perf_counter() + timeout
+    while time.perf_counter() < end:
+        if predicate():
+            return True
+        time.sleep(0.002)
+    return False
+
+
+class LeavingLoop(AcquisitionLoop):
+    """A loop that takes no calls until it leaves, then runs them on its way out."""
+
+    thread_name = "test-loop"
+
+    def __init__(self):
+        super().__init__(scope=None)
+        self.leave = threading.Event()
+
+    def _work(self):
+        while not self.leave.is_set():
+            time.sleep(0.002)
+
+
+def test_a_call_made_while_the_loop_runs_its_last_calls_waits_its_turn():
+    """Leaving, the thread runs what is still queued. A call made meanwhile
+    must not run in its caller beside them: two threads in the driver at once."""
+    lp = LeavingLoop()
+    with lp._lock:
+        lp._start_thread()
+    inside, busy, seen = threading.Event(), [], []
+
+    def first():
+        busy.append(1)
+        inside.set()
+        time.sleep(0.2)
+        busy.clear()
+
+    def second():
+        seen.append((threading.current_thread().name, bool(busy)))
+
+    waiter = threading.Thread(
+        target=lambda: lp.run_on_loop(first, timeout_s=2.0), daemon=True)
+    waiter.start()
+    assert wait_until(lambda: lp._calls)
+    lp.leave.set()
+    assert inside.wait(2.0)
+    lp.run_on_loop(second, timeout_s=2.0)
+    waiter.join(2.0)
+    assert seen == [("test-loop", False)]
+    lp._thread.join(2.0)
+    assert not lp._thread.is_alive()
+    assert lp.run_on_loop(lambda: "inline", timeout_s=0.5) == "inline"
+
+
+def test_a_call_already_running_at_the_timeout_is_given_a_moment(loop):
+    """Taken off the queue, it cannot be withdrawn: wait for it a little, and
+    if it still has not finished say the outcome is unknown, not "failed"."""
+    loop.start()
+    time.sleep(0.05)
+    assert loop.run_on_loop(lambda: time.sleep(0.3) or "applied",
+                            timeout_s=0.1) == "applied"
+    with pytest.raises(TimeoutError, match="outcome unknown"):
+        loop.run_on_loop(lambda: time.sleep(1.5), timeout_s=0.1)

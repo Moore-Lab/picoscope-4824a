@@ -5,19 +5,21 @@
  * bottom of the sidebar is rendered from /describe, i.e. from the same
  * registry the CLI builds its subcommands from.
  *
- * Four views. The first three are acquisition modes, and the instrument runs
- * one at a time:
+ * Two modes, and the instrument runs one at a time:
+ *   DAQ   — what the scope is for, and what the page opens on. Fixed-length
+ *           acquisitions written as usphere-DAQ HDF5 files (daq-*). Each one
+ *           that lands replaces the last on the plot; overlays — a pinned
+ *           acquisition, a saved file, a run's averaged ASD — stay put while
+ *           they do, so a benchmark can sit under the live updates.
  *   Scope — triggered sweeps (sweep-*): a repetitive signal stands still, and
  *           the trigger level and position are markers you can drag.
- *   Roll  — continuous streaming (stream-*): a rolling min/max envelope, and
- *           the mode that records a long stream to disk.
- *   DAQ   — fixed-length acquisitions written as usphere-DAQ HDF5 files
- *           (daq-*), with the waveform and ASD of each one as it lands.
+ * And one viewer, which never takes the instrument from anything:
  *   Files — the recordings library (files, file-waveform, file-spectrum):
  *           waveforms, ASD or PSD, several files at once, or one averaged
  *           curve over a whole run.
- * The page follows the instrument: if another client starts a stream, this
- * page switches to Roll rather than showing controls for a mode that is off.
+ * The page follows the instrument: a DAQ run or a sweep started elsewhere
+ * brings its mode up. Streaming is still in the API but not on this page; a
+ * stream started from the CLI shows as a banner, because it blocks both modes.
  *
  * URLs are RELATIVE (no leading slash) so the page works both standalone at /
  * and mounted under /scope by the xsphere-daq panel.
@@ -57,43 +59,105 @@ const INDICATOR = {
   'free-run':{ text: 'Free run', fg: '#bbb', bg: '#222',    edge: '#444' },
   stop:      { text: 'Stop',     fg: '#f99', bg: '#3a1414', edge: '#7a3030' },
   error:     { text: 'Error',    fg: '#f99', bg: '#3a1414', edge: '#7a3030' },
+  // The page's own, not the server's: nothing has answered for a while.
+  offline:   { text: 'Offline',  fg: '#fff', bg: '#5a1a1a', edge: '#a33' },
 };
 
 const $ = (id) => document.getElementById(id);
 const state = {
   open: false, streaming: false, recording: false,
-  channels: {}, traces: {}, window_s: 10,
-  view: 'scope',
+  online: true,             // false once polls stop getting answers
+  misses: 0,                // polls in a row that got no answer
+  lastContact: 0,           // when one last did (ms)
+  channels: {},
+  view: 'daq',
+  viewPickedAt: 0,          // when the view last changed, for stale statuses
   sweepState: null,         // server: sweep-trace .state / status .sweep
   sweepCfg: null,           // current settings, with local edits applied
-  cfgHoldUntil: 0,          // ignore server config briefly after a local edit
+  cfgHoldUntil: 0,          // ignore server config briefly after a local edit (older servers)
+  cfgSeq: 0,                // local edits sent; only the latest's reply settles
+  cfgSettledAt: 0,          // when it did: config polled before then is older
+  cfgPending: 0,            // sweep-sets in flight: the hold lasts while any is
+  cfgAcked: -1,             // newest config_gen in replies to this page's own commands
+  noSweepRun: false,        // the server answered sweep-run with a 404 (older)
   sweep: null,              // latest sweep payload
   sweepId: -1,
-  drag: null,               // { kind: 'level' | 'position', value }
+  sweepEpoch: null,         // the server session sweepId counts in
+  saving: false,            // a sweep-save is in flight
+  drag: null,               // { kind: 'level' | 'position', value } (+ start, grab, moved on the canvas)
   geom: null,               // last scope layout, for pointer hit-testing
   daqState: null,           // server: status .daq / daq-preview .state
   daqPreview: null,         // last acquisition, reduced for drawing
   daqId: -1,
+  daqEpoch: null,           // the server session daqId counts in
   files: { dir: '', listing: null, selected: [], channels: [],
            waveform: null, spectrum: null, busy: false },
+  overlays: [],             // DAQ view: references that survive each wipe
+  picker: { dir: '', listing: null },
 };
 
-const VIEW_KEY = 'picoscope.view';
+/** Overlays survive a reload: a benchmark is worth keeping across one. */
+const OVERLAY_KEY = 'picoscope.overlays';
+/** Overlays draw dashed, each in its own colour, so they never read as live. */
+const OVERLAY_COLORS = ['#f2f2f2', '#ff6fcf', '#b6ff6a', '#ffb347', '#6fe7ff', '#b79bff'];
+/** Distinguishes an overlay's channels from one another. */
+const OVERLAY_DASH = [[6, 4], [2, 3], [10, 3, 2, 3], [4, 2], [8, 6]];
 
 /* ------------------------------------------------------------------ api */
 
-async function api(name, params = {}, mutates = false) {
+/** How long a poll waits for its answer to start, and then for each further
+ *  piece of it: a server that hangs, rather than refusing the connection,
+ *  must still count as gone, and so must a link that drops mid-answer. A big
+ *  preview over a slow remote link keeps arriving, so it is not cut off.
+ *  Commands get no limit — opening the unit, starting a run or averaging a
+ *  folder can take longer. */
+const POLL_TIMEOUT_MS = 3000;
+
+async function api(name, params = {}, mutates = false, timeoutMs = 0) {
   const opts = mutates
     ? { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params) }
     : { method: 'GET' };
   const qs = !mutates && Object.keys(params).length
     ? '?' + new URLSearchParams(params) : '';
+  const ctl = timeoutMs ? new AbortController() : null;
+  let timer = null;
+  const arm = () => { clearTimeout(timer); timer = setTimeout(() => ctl.abort(), timeoutMs); };
+  if (ctl) { opts.signal = ctl.signal; arm(); }
+  let resp = null;
   try {
-    const resp = await fetch(`api/${name}${qs}`, opts);
-    return await resp.json();
+    resp = await fetch(`api/${name}${qs}`, opts);
+    let text = '';
+    if (ctl && resp.body) {
+      // Read it piece by piece, so the limit is on silence, not on the whole
+      // answer. Aborting errors the read, which lands in the catch below.
+      const reader = resp.body.getReader(), dec = new TextDecoder();
+      for (;;) {
+        arm();
+        const { done, value } = await reader.read();
+        if (done) break;
+        text += dec.decode(value, { stream: true });
+      }
+      text += dec.decode();
+    } else {
+      text = await resp.text();
+    }
+    try {
+      return JSON.parse(text);
+    } catch (err) {
+      // It answered, just not in JSON (a crash page): the server is there.
+      // A gateway saying the server behind it does not answer counts as gone.
+      return { ok: false, error: `HTTP ${resp.status} ${resp.statusText}`.trim(),
+               error_type: 'HTTPError', unreachable: resp.status >= 502 && resp.status <= 504 };
+    }
   } catch (err) {
-    return { ok: false, error: String(err), error_type: 'NetworkError' };
+    const error = !(ctl && ctl.signal.aborted) ? String(err)
+      : resp ? 'the answer stopped arriving' : `no answer within ${timeoutMs / 1000} s`;
+    // `unreachable`: no answer at all, as opposed to a command the server
+    // refused. Only this counts towards Offline.
+    return { ok: false, error, error_type: 'NetworkError', unreachable: true };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -122,6 +186,99 @@ function check(result, what) {
   }
   say(`${what}: ${(result && result.error) || 'failed'}`, 'err');
   return false;
+}
+
+/* -------------------------------------------------------------- contact */
+
+/** Polls in a row with no answer, and how long with none, before the page
+ *  says Offline: one miss can be a blip; two over 1.4 s is a server that is
+ *  down, restarting or hung. The time matters while the scope runs: the
+ *  sweep poll asks every 120 ms, so a blip of 250 ms can miss twice. */
+const OFFLINE_AFTER = 2;
+const OFFLINE_SILENCE_MS = 1400;
+
+/** Count a poll's outcome. False when it got no answer at all. */
+function noteContact(result) {
+  if (!result.unreachable) {
+    state.misses = 0;
+    state.lastContact = Date.now();
+    return true;
+  }
+  state.misses += 1;
+  if (state.online && state.misses >= OFFLINE_AFTER
+      && Date.now() - state.lastContact >= OFFLINE_SILENCE_MS) goOffline();
+  return false;
+}
+
+function sayOffline() {
+  say(state.lastContact
+    ? `offline — no answer from the server since ${new Date(state.lastContact).toLocaleTimeString()}`
+    : 'offline — the server does not answer', 'err');
+}
+
+/** A frozen trace must not look live: say so wherever it shows. */
+function goOffline() {
+  state.online = false;
+  $('offline').hidden = false;
+  $('daq-progress').textContent = 'offline';
+  sayOffline();
+  renderPlan();
+  renderButtons();
+  drawPlot();
+}
+
+/** The first good status after an outage. The server may be a new process
+ *  whose sweep and acquisition ids started again, so ask for the latest of
+ *  each rather than for "newer than" a cursor from before. Whether it is a
+ *  new process, and so whether the picture held is stale, is checkEpoch's
+ *  call; a server too old to send an epoch only gets this. */
+function goOnline() {
+  state.online = true;
+  $('offline').hidden = true;
+  state.sweepId = -1;
+  state.daqId = -1;
+  state.noSweepRun = false;               // it may be a newer server now
+  say('reconnected');
+  pollSweepSoon();
+  pollDaqSoon();
+}
+
+/** Each server process numbers its sweeps and acquisitions from 1 again, and
+ *  names itself with an epoch (one for sweeps, one for DAQ). A new one means
+ *  the cursor and the picture belong to a process that is gone: drop both,
+ *  even while the new one has nothing to show yet — an old trace, legend and
+ *  measurements under a live indicator read as live. Then ask for its latest.
+ *  `kind` is 'sweep' or 'daq'; `st` is that state from any answer. */
+function checkEpoch(kind, st) {
+  const epoch = st && st.epoch;
+  const key = kind === 'sweep' ? 'sweepEpoch' : 'daqEpoch';
+  if (!epoch || epoch === state[key]) return;     // an old server sends none
+  const was = state[key];
+  state[key] = epoch;
+  // A run the old process was taking died with it. Nothing else says so: the
+  // header still read 'run started', and a quick restart never shows Offline.
+  const held = kind === 'sweep' ? state.sweepState : state.daqState;
+  if (was && held && held.running) {
+    say(kind === 'sweep' ? 'the server restarted — the scope was stopped'
+                         : 'the server restarted — the DAQ run was interrupted', 'err');
+  }
+  if (kind === 'sweep') {
+    state.cfgAcked = -1;                          // its config_gen starts at 0 again
+    state.noSweepRun = false;                     // and it may know sweep-run
+    if (!state.sweep && state.sweepId < 0) return;  // nothing held yet
+    state.sweep = null;
+    state.sweepId = -1;
+    pollSweepSoon();
+  } else {
+    if (!state.daqPreview && state.daqId < 0) return;
+    state.daqPreview = null;
+    state.daqId = -1;
+    pollDaqSoon();
+  }
+  renderLegend();
+  renderMeasurementTable();
+  renderButtons();
+  drawPlot();
 }
 
 /* ------------------------------------------------------------- channels */
@@ -193,7 +350,7 @@ async function pushChannel(ch) {
   const result = await api('channel-set', params, true);
   if (check(result, `channel ${ch}`)) {
     say(`channel ${ch} updated`);
-    refreshPlan();
+    refreshDaqPlan();
   }
   refresh();
 }
@@ -222,23 +379,171 @@ function enabledChannels() {
   return CHANNELS.filter((ch) => state.channels[ch] && state.channels[ch].enabled);
 }
 
+/* ------------------------------------------------------------ over range */
+
+/** What the plot shows: the sweep in Scope, the last acquisition in DAQ. */
+function shownData() {
+  return state.view === 'scope' ? state.sweep
+    : state.view === 'daq' ? state.daqPreview : null;
+}
+
+/** Did `ch` go past its range in `data`? The driver's over-range bit, as the
+ *  sweep's or the acquisition's `overflow`, else the measurement's own flag.
+ *  A server too old to send either reads as not clipped. */
+function overRange(data, ch) {
+  if (!data) return false;
+  if (data.overflow && ch in data.overflow) return !!data.overflow[ch];
+  const m = data.measurements && data.measurements[ch];
+  return !!(m && m.overflow);
+}
+
+/** The range (volts) the data was taken on: its own, else the run's (an
+ *  older server sends no ranges with an acquisition). */
+function rangeOf(data, ch) {
+  const plan = state.view === 'daq' && state.daqState && state.daqState.plan;
+  return (data && data.ranges && data.ranges[ch]) || (plan && plan.ranges && plan.ranges[ch]) || 0;
+}
+
+/** The range the data was taken on, as a label; failing that, the one now. */
+function takenOn(data, ch) {
+  const v = rangeOf(data, ch);
+  if (v) return `±${fmtSI(v, 'V')}`;
+  return (state.channels[ch] && RANGE_LABEL[state.channels[ch].range]) || '';
+}
+
+/** The middle of the ADC's window when the data was taken, in the data's
+ *  volts. A server that takes the analogue offset out of its volts sends the
+ *  offset with them (or with the run's plan), and its rails then sit at
+ *  ±range less the offset; an older one sends the ADC's own volts, about 0. */
+function centreOf(data, ch) {
+  const plan = state.view === 'daq' && state.daqState && state.daqState.plan;
+  const off = data && data.offsets ? data.offsets : plan && plan.offsets;
+  return off && off[ch] ? -off[ch] : 0;
+}
+
+/** A rail of the data's window as a label: +1 the top one, -1 the bottom. */
+function railText(data, ch, rail) {
+  const v = centreOf(data, ch) + rail * rangeOf(data, ch);
+  return v ? `${v > 0 ? '+' : '−'}${fmtSI(Math.abs(v), 'V')}` : '0 V';
+}
+
+/** A record that stays this close to a rail (as a fraction of the range) sits on it. */
+const AT_RAIL = 0.99;
+
+/** +1 when every sample of a clipped record sits on its top rail, -1 on its
+ *  bottom one, else 0. Its p-p then says nothing (it is about 0), and the
+ *  signal was past that rail the whole time. */
+function railed(data, ch) {
+  const m = data && data.measurements && data.measurements[ch];
+  const r = rangeOf(data, ch), c = centreOf(data, ch);
+  if (!m || !r || !overRange(data, ch)) return 0;
+  if (m.min != null && m.min - c >= AT_RAIL * r) return 1;
+  if (m.max != null && m.max - c <= -AT_RAIL * r) return -1;
+  return 0;
+}
+
+function overTitle(data, ch) {
+  const rail = railed(data, ch);
+  const what = rail
+    ? `Every sample sits on its ${railText(data, ch, rail)} rail: `
+      + `the signal was ${rail > 0 ? 'above' : 'below'} it the whole record, so the mean is a bound. `
+    : `${state.view === 'daq' ? 'p-p and ac rms read' : 'p-p reads'} at least the value shown, `
+      + 'the mean and rms are unreliable, the frequency is unaffected. ';
+  // An analogue offset moves the window off ±range about 0 V: name the window,
+  // and the offset as the other way out.
+  const off = -centreOf(data, ch);
+  const past = off
+    ? `its ${railText(data, ch, -1)} to ${railText(data, ch, 1)} window (${takenOn(data, ch)} `
+      + `with a ${off > 0 ? '+' : '−'}${fmtSI(Math.abs(off), 'V')} offset)`
+    : `its ${takenOn(data, ch)} range`;
+  return `${ch} went past ${past}: the trace is clipped at the rails. `
+    + what + (off ? 'Choose a larger range or a different analogue offset.' : 'Choose a larger range.');
+}
+
+/** The red OVER tag a clipped channel gets in the legend. */
+function overTag(data, ch) {
+  const tag = document.createElement('b');
+  tag.className = 'over';
+  tag.textContent = 'OVER';
+  tag.title = overTitle(data, ch);
+  return tag;
+}
+
+/** Clipping only pulls samples in towards the range, so these can only come
+ *  out low and read "at least". */
+const AT_LEAST = new Set(['vpp', 'std']);
+
+/** A measurement as the legend and the table show it. A clipped channel's
+ *  amplitudes are marked, never plain: ≥ where the value is a bound, ⚠ on the
+ *  mean and rms, which clipping changes by an amount the samples cannot tell.
+ *  Frequency comes from level crossings, which clipping leaves where they
+ *  were, so it stays as it is. A record sitting on one rail (`rail`, from
+ *  railed()) has no p-p to speak of, and every sample was past that rail, so
+ *  its mean is a bound too. */
+function measText(key, val, clipped, rail = 0) {
+  if (val == null) return '—';
+  if (key === 'freq_hz') return fmtFreq(val);
+  if (!clipped) return fmtVolts(val);
+  if (rail && key === 'vpp') return 'at rail';
+  const mark = AT_LEAST.has(key) ? '≥'
+    : rail && key === 'mean' ? (rail > 0 ? '≥' : '≤') : '⚠';
+  return `${mark} ${fmtVolts(val)}`;
+}
+
 function renderLegend() {
+  if (state.view === 'files') return;          // drawFiles writes its own
   const host = $('legend');
   host.innerHTML = '';
-  const meas = state.view === 'scope' && state.sweep ? state.sweep.measurements || {} : {};
+  const data = shownData();
+  const meas = (data && data.measurements) || {};
   enabledChannels().forEach((ch) => {
     const el = document.createElement('span');
     const dot = document.createElement('i');
     dot.style.background = COLORS[CHANNELS.indexOf(ch)];
-    let text = `${ch}  ${RANGE_LABEL[state.channels[ch].range] || ''}`;
+    // DAQ names the range the acquisition shown was taken on: the setting may
+    // have changed since. Scope names the one set now, which it draws on.
+    const daq = state.view === 'daq' && data;
+    let text = `${ch}  ${daq ? takenOn(data, ch) : RANGE_LABEL[state.channels[ch].range] || ''}`;
+    // An analogue offset shifts the window the screen shows (the page cannot
+    // set one, so it may come as a surprise): say so.
+    const off = daq ? -centreOf(data, ch) : state.channels[ch].analogue_offset || 0;
+    if (off) text += ` ${off > 0 ? '+' : '−'}${fmtSI(Math.abs(off), 'V')} offset`;
+    // Scope view draws each channel on its own range: say its scale.
+    if (state.view === 'scope') text += ` · ${fmtSI(chanRange(ch) / (DIV_Y / 2), 'V')}/div`;
     const m = meas[ch];
+    const clip = overRange(data, ch);
+    const rail = railed(data, ch);
     if (m) {
-      text += ` · ${fmtVolts(m.vpp)} pp`;
+      text += rail ? ` · at the ${railText(data, ch, rail)} rail`
+        : ` · ${measText('vpp', m.vpp, clip)} pp`;
       if (m.freq_hz) text += ` · ${fmtFreq(m.freq_hz)}`;
+      else if (state.view === 'daq' && m.rms != null) text += ` · ${measText('rms', m.rms, clip)} rms`;
     }
     el.append(dot, document.createTextNode(text));
+    if (clip) {
+      const tag = overTag(data, ch);
+      // A Scope trace still held from another range (stopped, or waiting on
+      // a trigger): the label is the range now, so the tag names the one hit.
+      const was = rangeOf(data, ch);
+      if (!daq && was && Math.abs(was - chanRange(ch)) > 1e-6 * was) {
+        tag.textContent += ` ${takenOn(data, ch)}`;
+      }
+      el.append(tag);
+    }
     host.appendChild(el);
   });
+  if (state.view === 'daq') {
+    state.overlays.forEach((ov) => {
+      const el = document.createElement('span');
+      const key = document.createElement('i');
+      key.className = 'ovkey';
+      key.style.background = 'none';
+      key.style.borderTop = `2px dashed ${ov.color}`;
+      key.style.height = '0';
+      el.append(key, document.createTextNode(ov.label));
+      host.appendChild(el);
+    });
+  }
 }
 
 /* ------------------------------------------------------------ formatting */
@@ -299,60 +604,56 @@ function roundTo(v, step) {
 
 /* ------------------------------------------------------------------ views */
 
-function readStoredView() {
-  try { return localStorage.getItem(VIEW_KEY); } catch (err) { return null; }
-}
-
-function storeView(view) {
-  try { localStorage.setItem(VIEW_KEY, view); } catch (err) { /* private mode */ }
-}
-
 function applyView() {
   document.querySelectorAll('[data-view]').forEach((el) => {
     el.hidden = !el.dataset.view.split(',').includes(state.view);
   });
-  ['scope', 'roll', 'daq', 'files'].forEach((v) => {
+  ['daq', 'scope'].forEach((v) => {
     $(`view-${v}`).setAttribute('aria-checked', String(state.view === v));
   });
-  // DAQ and Files draw a waveform above a spectrum; the live modes use one panel.
-  $('plot2').hidden = !(state.view === 'daq' || state.view === 'files');
-  $('plotnote').textContent = state.view === 'roll'
-    ? 'Live min/max envelope. A transient shorter than one bin still shows, '
-      + 'because each bin keeps both extremes.'
-    : '';
+  $('view-files').setAttribute('aria-pressed', String(state.view === 'files'));
+  // DAQ and Files draw a waveform above a spectrum; Scope is one display.
+  $('plot2').hidden = state.view === 'scope';
+  $('plotnote').textContent = '';
   renderLegend();
   renderMeasurementTable();
-  if (state.view === 'files' && !state.files.listing) loadFolder('');
+  // Each visit lists afresh, so runs recorded since the last one show
+  // without Refresh; the folder and the files still in it stay selected.
+  if (state.view === 'files') loadFolder(state.files.listing ? state.files.dir : '', true);
   if (state.view === 'daq') refreshDaqPlan();
   drawPlot();
 }
 
-/** Switch views. Switching mode stops the other acquisition — but never a
- *  recording, which is the one thing that would lose data. */
+function daqRunning() {
+  return !!(state.daqState && state.daqState.running);
+}
+
+/** The mode to return to when the Files viewer is closed. */
+state.lastMode = 'daq';
+
+/** Switch views. Going to DAQ stops a running scope (nothing is lost: a sweep
+ *  is a display). Going to Scope never stops a DAQ run — that is a dataset —
+ *  and says so instead. Files is a viewer and stops nothing. */
 async function setView(view) {
   if (view === state.view) return;
-  // Files is a viewer, and DAQ has its own Start button: neither takes the
-  // instrument away from a running mode just because someone looked.
-  if (view === 'scope' && state.streaming) {
-    if (state.recording) {
-      say('a recording is running — stop it before switching to Scope', 'err');
-      return;
-    }
-    const r = await api('stream-stop', {}, true);
-    if (!check(r, 'stop stream')) return;
-    state.streaming = false;
-    state.traces = {};
-    say('stream stopped — Scope view');
-  } else if (view === 'roll' && state.sweepState && state.sweepState.running) {
+  if (view === 'scope' && daqRunning()) {
+    say('a DAQ run is in progress — stop it before switching to Scope', 'err');
+    return;
+  }
+  if (view === 'daq' && sweepRunning()) {
     const r = await api('sweep-stop', {}, true);
     if (!check(r, 'stop scope')) return;
+    noteOwnGen(r.sweep);
     renderSweepState(r.sweep);
-    say('scope stopped — Roll view');
+    say('scope stopped — DAQ');
   }
+  if (state.view === 'daq' || state.view === 'scope') state.lastMode = state.view;
   state.view = view;
-  storeView(view);
+  state.viewPickedAt = Date.now();
   applyView();
   refresh();
+  if (view === 'daq') pollDaqSoon();
+  if (view === 'scope') pollSweepSoon();
 }
 
 /* ------------------------------------------------------------- the scope */
@@ -361,15 +662,45 @@ function sweepRunning() {
   return !!(state.sweepState && state.sweepState.running);
 }
 
+/** `cfg` with this page's edits applied, as the server will have it: a
+ *  standing mode is also the one Run goes back to. */
+function withChanges(cfg, changes) {
+  const out = { ...cfg, ...changes };
+  if (changes.mode && changes.mode !== 'single' && cfg.run_mode) out.run_mode = changes.mode;
+  return out;
+}
+
+/** Note the settings number (config_gen) on the answer to one of this page's
+ *  own commands. An answer carrying an older one is stale, whenever it
+ *  arrives (takesConfig). A server too old to number them sends none. */
+function noteOwnGen(st) {
+  if (!st) return;
+  checkEpoch('sweep', st);                // a new server process counts from 0
+  if (typeof st.config_gen === 'number') state.cfgAcked = Math.max(state.cfgAcked, st.config_gen);
+}
+
 /** Change scope settings. Applied locally at once so controls and markers do
  *  not snap back while the request is in flight. */
 async function sweepSet(changes, what = 'setting') {
-  if (state.sweepCfg) state.sweepCfg = { ...state.sweepCfg, ...changes };
+  if (state.sweepCfg) state.sweepCfg = withChanges(state.sweepCfg, changes);
+  const seq = ++state.cfgSeq;
+  state.cfgPending += 1;
   state.cfgHoldUntil = Date.now() + 2000;
   syncSweepControls(true);
   drawPlot();
-  const result = await api('sweep-set', changes, true);
+  let result;
+  try {
+    result = await api('sweep-set', changes, true);
+  } finally {
+    state.cfgPending -= 1;
+  }
+  noteOwnGen(result.sweep);
+  // Only the latest edit's reply settles the controls. An earlier one,
+  // answered while a later edit is in flight (a held arrow key), would pull
+  // the knob back, and the next step would start from there.
+  if (seq !== state.cfgSeq) { if (!result.ok) check(result, what); return; }
   state.cfgHoldUntil = 0;
+  state.cfgSettledAt = Date.now();
   if (check(result, what)) {
     renderSweepState(result.sweep);
   } else {
@@ -377,51 +708,128 @@ async function sweepSet(changes, what = 'setting') {
   }
 }
 
+/** True for the 404 of a server that has no such command yet. */
+function noRoute(result) {
+  return result.ok === undefined && result.detail === 'Not Found';
+}
+
+/** Run and Single. sweep-run starts a stopped scope or re-arms a running one,
+ *  and the server decides which: the page's idea, from a poll up to 120 ms
+ *  old, can be wrong — a single may have landed and stopped the scope since,
+ *  and a sweep-set would then only have stored the mode. */
 async function runScope(mode) {
-  const running = sweepRunning();
   say(mode === 'single' ? 'waiting for one trigger…' : 'starting scope…', 'busy');
-  const result = running
-    ? await api('sweep-set', { mode }, true)       // Single while running
-    : await api('sweep-start', { mode }, true);
+  let result = state.noSweepRun ? null : await api('sweep-run', { mode }, true);
+  if (!result || noRoute(result)) {
+    state.noSweepRun = true;              // not asked again until a reconnect
+    result = await runScopeOld(mode);
+  }
+  noteOwnGen(result.sweep);
   if (check(result, 'scope')) {
+    state.sweepId = -1;                   // as in startDaq
     renderSweepState(result.sweep);
-    say(mode === 'single' ? 'single sweep armed' : 'scope running');
+    // A single can land before this reply; one still waiting is watched in
+    // renderSweepState, which replaces 'armed' once it lands or is stopped.
+    const waiting = !!(result.sweep && result.sweep.running);
+    state.singleArmed = mode === 'single' && waiting;
+    say(mode !== 'single' ? 'scope running'
+      : waiting ? 'single sweep armed' : 'single sweep captured');
   }
   pollSweepSoon();
+}
+
+/** The same against a server from before sweep-run: choose from the last
+ *  poll, and if sweep-set finds the scope stopped after all, start it. */
+async function runScopeOld(mode) {
+  if (sweepRunning()) {
+    const r = await api('sweep-set', { mode }, true);
+    if (!r.ok || !r.sweep || r.sweep.running) return r;
+  }
+  return api('sweep-start', { mode }, true);
 }
 
 async function stopScope() {
   const result = await api('sweep-stop', {}, true);
   if (check(result, 'stop')) {
+    noteOwnGen(result.sweep);
     renderSweepState(result.sweep);
     say('scope stopped');
   }
 }
 
+/** Save the sweep on screen. While the scope runs the server has usually
+ *  moved on from it, so it is named by id (and the epoch the id counts in).
+ *  A server too old to take them drops both and saves its latest: the
+ *  reply's sweep_id then differs, and the page says so. */
 async function saveSweep() {
+  const shown = state.sweep;
+  if (!shown || state.saving) return;
+  state.saving = true;                    // one at a time: no double save
+  renderButtons();
   say('saving sweep…', 'busy');
-  const result = await api('sweep-save', { name: 'sweep' }, true);
+  let result;
+  try {
+    result = await api('sweep-save', { name: 'sweep', sweep_id: shown.id,
+                                       epoch: shown.epoch }, true);
+  } finally {
+    state.saving = false;
+    renderButtons();
+  }
   if (check(result, 'save')) {
-    say(`saved ${result.saved.split(/[\\/]/).pop()}`);
-    loadRecordings();
+    const over = Object.keys(result.overflow || {}).filter((ch) => result.overflow[ch]);
+    const other = result.sweep_id !== shown.id;
+    say(`saved ${result.saved.split(/[\\/]/).pop()}`
+      + (other ? ` — sweep ${result.sweep_id}, not the one on screen (${shown.id})` : '')
+      + (over.length ? ` — ${over.join(' ')} over range, clipped` : ''),
+      other || over.length ? 'busy' : '', other ? 5000 : 0);
   }
 }
 
-/** The mode the Run button should use: the trigger-mode control's choice. */
+/** The mode Run uses: the server's standing mode, with this page's edits, so
+ *  after a Single, a reload or on a second client Run still does what the
+ *  operator chose. A server too old to send one: the trigger-mode control. */
 function selectedMode() {
+  const cfg = state.sweepCfg;
+  if (cfg && cfg.run_mode) return cfg.run_mode;
   const on = document.querySelector('#t-mode .seg-btn[aria-checked="true"]');
   return on ? on.dataset.mode : 'auto';
 }
 
-function renderSweepState(st) {
+/** Whether `st`'s settings may replace the page's. Never while one of this
+ *  page's edits is in flight or a marker is held. A server that numbers its
+ *  settings says which answer is newer, whichever arrives last: one older
+ *  than the replies to this page's own commands is stale. Without numbers
+ *  (an older server) it goes by time: `asked`, when a poll asked for `st`,
+ *  must be after the last local edit settled — the server may not have
+ *  applied it before then. */
+function takesConfig(st, asked) {
+  if (state.drag || state.cfgPending > 0) return false;
+  if (typeof st.config_gen === 'number') return st.config_gen >= state.cfgAcked;
+  return Date.now() >= state.cfgHoldUntil && asked >= state.cfgSettledAt;
+}
+
+function renderSweepState(st, asked = Infinity) {
   if (!st) return;
+  checkEpoch('sweep', st);
   state.sweepState = st;
-  if (Date.now() >= state.cfgHoldUntil && !state.drag) {
-    state.sweepCfg = { ...st.config };
+  if (state.singleArmed && !st.running) {
+    // Nothing else replaces 'single sweep armed': the single landed (here, or
+    // on another client's edit) or the scope was stopped.
+    state.singleArmed = false;
+    sayLive(st.stopped_reason && st.stopped_reason !== 'stopped'
+      ? st.stopped_reason : 'scope stopped');
   }
+  if (takesConfig(st, asked)) state.sweepCfg = { ...st.config };
   syncSweepControls(false);
   renderPlan();
   renderButtons();
+}
+
+/** Add a value another client set, which the menu lacks, where it sorts:
+ *  appended, they piled up after the largest entry in arrival order. */
+function addSorted(sel, value, text) {
+  const next = [...sel.options].find((o) => Number(o.value) > value);
+  sel.add(new Option(text, String(value)), next || null);
 }
 
 /** Mirror the settings into the controls, leaving alone whatever the user is
@@ -430,11 +838,13 @@ function syncSweepControls(local) {
   const cfg = state.sweepCfg;
   if (!cfg) return;
   const active = document.activeElement;
-  // Single is a one-shot, not a standing choice: keep showing the mode that
-  // Run will go back to.
-  if (cfg.mode !== 'single') {
+  // Single is a one-shot, not a standing choice: show the mode that Run goes
+  // back to. The server says which; an older one does not, and while it
+  // holds 'single' the buttons are left as they were.
+  const lit = cfg.run_mode || (cfg.mode !== 'single' ? cfg.mode : null);
+  if (lit) {
     document.querySelectorAll('#t-mode .seg-btn').forEach((b) => {
-      b.setAttribute('aria-checked', String(b.dataset.mode === cfg.mode));
+      b.setAttribute('aria-checked', String(b.dataset.mode === lit));
     });
   }
   if (active !== $('t-source')) $('t-source').value = cfg.source;
@@ -448,7 +858,7 @@ function syncSweepControls(local) {
   const auto = $('t-auto');
   if (active !== auto) {
     if (![...auto.options].some((o) => Number(o.value) === cfg.auto_ms)) {
-      auto.add(new Option(`${cfg.auto_ms} ms`, String(cfg.auto_ms)));
+      addSorted(auto, cfg.auto_ms, `${cfg.auto_ms} ms`);
     }
     auto.value = String(cfg.auto_ms);
   }
@@ -457,20 +867,24 @@ function syncSweepControls(local) {
     const hit = [...div.options].find(
       (o) => Math.abs(Number(o.value) - cfg.time_per_div) <= cfg.time_per_div * 1e-6);
     if (!hit) {
-      div.add(new Option(`${fmtSI(cfg.time_per_div, 's')}/div`, String(cfg.time_per_div)));
+      addSorted(div, cfg.time_per_div, `${fmtSI(cfg.time_per_div, 's')}/div`);
     }
     div.value = hit ? hit.value : String(cfg.time_per_div);
   }
   const smp = $('tb-samples');
   if (active !== smp) {
     if (![...smp.options].some((o) => Number(o.value) === cfg.samples)) {
-      smp.add(new Option(cfg.samples.toLocaleString(), String(cfg.samples)));
+      // Grouped as the menu's own entries are: '65 536', not '65,536'.
+      addSorted(smp, cfg.samples, cfg.samples.toLocaleString('en-US').replace(/,/g, ' '));
     }
     smp.value = String(cfg.samples);
   }
-  const pos = $('tb-pos');
+  // The knob follows even while focused: a slider keeps focus after a drag,
+  // and a stale knob would make the next arrow key step from the old value.
+  // During a drag posNow is the drag's own value, so this cannot fight it;
+  // between key presses replies older than the last edit never reach cfg.
   const posNow = state.drag && state.drag.kind === 'position' ? state.drag.value : cfg.position;
-  if (active !== pos || local) pos.value = posNow;
+  $('tb-pos').value = posNow;
   $('tb-pos-val').textContent = `${Math.round(posNow)} %`;
 }
 
@@ -491,7 +905,10 @@ function renderPlan() {
     lines.push(`auto fires after ${fmtSI(cfg.auto_ms_effective / 1000, 's')} without a trigger`
       + (cfg.auto_ms ? '' : ' (automatic)'));
   }
-  if (st.running) {
+  if (!state.online) {
+    // A rate from before the outage would read as live.
+    lines.push('offline — the trace is the last sweep received');
+  } else if (st.running) {
     lines.push(`${st.sweep_rate_hz.toFixed(1)} sweeps/s · ${st.sweeps.toLocaleString()} this run`);
   } else if (st.stopped_reason && st.stopped_reason !== 'stopped') {
     lines.push(st.stopped_reason);
@@ -499,6 +916,13 @@ function renderPlan() {
   const warns = (st.warnings || []).slice();
   if (st.error) warns.unshift(st.error);
   warns.forEach((w) => lines.push('⚠ ' + w));
+  // What a stopped scope was failing on is history, not a warning about the
+  // settings now: muted. (An older server sends it as error instead.)
+  if (!st.running && st.last_error) {
+    const text = String(st.last_error).replace(/[&<>]/g,
+      (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
+    lines.push(`<span class="muted">last error: ${text}</span>`);
+  }
   host.innerHTML = lines.join('<br>');
   host.className = 'plan' + (warns.length ? ' bad' : '');
 }
@@ -506,44 +930,103 @@ function renderPlan() {
 function renderButtons() {
   const open = state.open;
   const running = sweepRunning();
-  const other = state.streaming;
-  $('btn-run').disabled = !open || running || other;
-  $('btn-single').disabled = !open || other;
-  $('btn-halt').disabled = !running;
-  $('btn-save-sweep').disabled = !state.sweep;
-  $('btn-stream').disabled = !open || state.streaming || running;
-  $('btn-stream-stop').disabled = !state.streaming;
-  $('btn-record').disabled = !state.streaming || state.recording;
-  $('btn-record-stop').disabled = !state.recording;
-  $('btn-siggen').disabled = !open;
-  $('btn-siggen-off').disabled = !open;
-  const daqRunning = !!(state.daqState && state.daqState.running);
-  $('btn-daq').disabled = !open || daqRunning || other || running;
-  $('btn-daq-stop').disabled = !daqRunning;
+  const recording = daqRunning();
+  const blocked = state.streaming;              // a stream from elsewhere
+  // Offline, the running/stopped state is a guess. The DAQ run's Stop stays:
+  // a recording is the one thing worth trying to end over a bad link.
+  const off = !state.online;
+  $('btn-run').disabled = off || !open || running || recording || blocked;
+  $('btn-single').disabled = off || !open || recording || blocked;
+  $('btn-halt').disabled = off || !running;
+  $('btn-save-sweep').disabled = off || !state.sweep || state.saving;
+  $('btn-siggen').disabled = !open || recording;
+  $('btn-siggen-off').disabled = !open || recording;
+  $('btn-daq').disabled = off || !open || recording || running || blocked;
+  $('btn-daq-stop').disabled = !recording;
+  $('btn-ov-pin').disabled = !state.daqPreview;
+  $('btn-ov-clear').disabled = !state.overlays.length;
 }
 
 let sweepTimer = null;
+let sweepFetchedAt = 0;
 
-/** Fetch the newest sweep. Runs fast while the scope runs, slowly otherwise,
- *  and not at all while the tab is hidden. */
+/** How often the sweep and acquisition polls fetch while the plot is not
+ *  displayed. The xsphere-daq shell keeps this page in a display:none iframe
+ *  while the operator looks at a camera, and document.hidden stays false
+ *  there. They still look every UNSEEN_CHECK_MS, so they pick up again as
+ *  soon as it is shown — without relying on the page being rendered. */
+const UNSEEN_POLL_MS = 2000;
+const UNSEEN_CHECK_MS = 200;
+
+function plotShown() {
+  return $('plot').clientWidth > 0;
+}
+
+/** True when a poll should not fetch yet: the plot is not displayed and it
+ *  fetched less than UNSEEN_POLL_MS ago. */
+function unseenWait(fetchedAt) {
+  return !plotShown() && Date.now() - fetchedAt < UNSEEN_POLL_MS;
+}
+
+/** One int16 envelope (base64 of little-endian codes) back to volts:
+ *  zero + code × scale, the server's own arithmetic, in doubles. */
+function unpackCodes(b64, zero, scale) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const view = new DataView(bytes.buffer);
+  const out = new Float64Array(bytes.length >> 1);
+  for (let i = 0; i < out.length; i++) out[i] = zero + view.getInt16(2 * i, true) * scale;
+  return out;
+}
+
+/** A sweep's traces as volts. The poll asks for encoding=int16, about a
+ *  quarter of the bytes of float JSON; it is decoded once here, not on
+ *  every redraw. An older server drops the ask and sends floats, and so
+ *  does a channel with nothing to scale by: those pass through as sent. */
+function unpackSweep(sw) {
+  Object.values(sw.traces || {}).forEach((tr) => {
+    if (typeof tr.min === 'string') tr.min = unpackCodes(tr.min, tr.zero, tr.scale);
+    if (typeof tr.max === 'string') tr.max = unpackCodes(tr.max, tr.zero, tr.scale);
+  });
+  return sw;
+}
+
+/** How often a running scope's sweep is fetched, at most. */
+const SWEEP_POLL_MS = 120;
+
+/** Fetch the newest sweep. Runs fast while the scope runs, slowly otherwise
+ *  or while the plot is not displayed, and not at all while the tab is
+ *  hidden or the server is not answering (the status poll notices it back). */
 async function pollSweep() {
   clearTimeout(sweepTimer);
-  if (state.view === 'scope' && state.open && !document.hidden) {
+  if (unseenWait(sweepFetchedAt)) { sweepTimer = setTimeout(pollSweep, UNSEEN_CHECK_MS); return; }
+  let paced = 0;
+  if (state.view === 'scope' && state.open && state.online && !document.hidden) {
+    const asked = Date.now();
+    sweepFetchedAt = asked;
     const width = state.geom ? Math.round(state.geom.pw) : 900;
     const result = await api('sweep-trace', {
-      since: state.sweepId, max_points: Math.max(100, Math.min(4000, width)) });
-    if (result.ok) {
+      since: state.sweepId, max_points: Math.max(100, Math.min(4000, width)),
+      encoding: 'int16' }, false, POLL_TIMEOUT_MS);
+    // The next one waits at least twice as long as this one took, so a slow
+    // link carries sweeps a third of the time rather than all of it, and the
+    // cameras sharing it keep their share. Never slower than an unseen plot.
+    paced = Math.min(UNSEEN_POLL_MS, 2 * (Date.now() - asked));
+    if (noteContact(result) && result.ok) {
+      checkEpoch('sweep', result.state);       // before taking its sweep
       if (result.sweep) {
-        state.sweep = result.sweep;
+        state.sweep = unpackSweep(result.sweep);
         state.sweepId = result.sweep.id;
         renderLegend();
         renderMeasurementTable();
       }
-      renderSweepState(result.state);
+      renderSweepState(result.state, asked);
       drawPlot();
     }
   }
-  sweepTimer = setTimeout(pollSweep, sweepRunning() ? 120 : 700);
+  sweepTimer = setTimeout(pollSweep, !plotShown() ? UNSEEN_CHECK_MS
+                                   : Math.max(sweepRunning() ? SWEEP_POLL_MS : 700, paced));
 }
 
 function pollSweepSoon() {
@@ -555,7 +1038,6 @@ function pollSweepSoon() {
 
 function drawPlot() {
   if (state.view === 'scope') drawScope();
-  else if (state.view === 'roll') drawRoll();
   else if (state.view === 'daq') drawDaq();
   else drawFiles();
 }
@@ -572,86 +1054,31 @@ function sizeCanvas(canvas) {
   return { ctx, w, h };
 }
 
-function drawRoll() {
-  const canvas = $('plot');
-  const { ctx, w, h } = sizeCanvas(canvas);
-
-  const pad = { l: 52, r: 10, t: 10, b: 20 };
-  const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
-  if (pw <= 0 || ph <= 0) return;
-
-  const channels = enabledChannels().filter((ch) => state.traces[ch]);
-
-  // Scale to the largest enabled range so channels stay comparable, and so
-  // the axis does not jump around as the signal changes.
-  let span = 0.01;
-  channels.forEach((ch) => {
-    const t = state.traces[ch];
-    (t.max || []).forEach((v) => { span = Math.max(span, Math.abs(v)); });
-    (t.min || []).forEach((v) => { span = Math.max(span, Math.abs(v)); });
-  });
-  span *= 1.15;
-
-  const y = (v) => pad.t + ph / 2 - (v / span) * (ph / 2);
-
-  // grid
-  ctx.strokeStyle = '#1e1e1e'; ctx.lineWidth = 1;
-  ctx.fillStyle = '#666'; ctx.font = '10px system-ui'; ctx.textAlign = 'right';
-  for (let i = -2; i <= 2; i++) {
-    const v = span * i / 2, py = Math.round(y(v)) + 0.5;
-    ctx.beginPath(); ctx.moveTo(pad.l, py); ctx.lineTo(w - pad.r, py); ctx.stroke();
-    ctx.fillText(fmtVolts(v), pad.l - 6, py + 3);
-  }
-  ctx.textAlign = 'center';
-  for (let i = 0; i <= 4; i++) {
-    const px = pad.l + pw * i / 4;
-    ctx.beginPath(); ctx.moveTo(px, pad.t); ctx.lineTo(px, pad.t + ph); ctx.stroke();
-    const secs = state.window_s * (1 - i / 4);
-    ctx.fillText(secs === 0 ? 'now' : `-${fmtTime(secs)}`, px, h - 6);
-  }
-
-  if (!channels.length) {
-    ctx.fillStyle = '#555'; ctx.font = '13px system-ui';
-    ctx.fillText(state.open ? 'start a stream to see live data'
-                            : 'connect the scope to begin', pad.l + pw / 2, pad.t + ph / 2);
-    return;
-  }
-
-  channels.forEach((ch) => {
-    const t = state.traces[ch];
-    const n = (t.max || []).length;
-    if (!n) return;
-    const color = COLORS[CHANNELS.indexOf(ch)];
-    const x = (i) => pad.l + (n === 1 ? pw : (pw * i) / (n - 1));
-
-    // Envelope band: min..max per bin. This is the point of the whole design —
-    // a spike far shorter than a bin still paints, because the bin kept it.
-    // '38' is the alpha byte (22%), which REQUIRES color to be 6-digit hex --
-    // see the note on COLORS. A 3-digit color here silently paints opaque grey.
-    ctx.fillStyle = color + '38';
-    ctx.beginPath();
-    ctx.moveTo(x(0), y(t.max[0]));
-    for (let i = 1; i < n; i++) ctx.lineTo(x(i), y(t.max[i]));
-    for (let i = n - 1; i >= 0; i--) ctx.lineTo(x(i), y(t.min[i]));
-    ctx.closePath(); ctx.fill();
-
-    ctx.strokeStyle = color; ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    for (let i = 0; i < n; i++) {
-      const px = x(i), py = y(t.mean[i]);
-      i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
-    }
-    ctx.stroke();
-  });
+/** A channel's vertical scale in scope view: its own input range is the full
+ *  height, as on a bench scope, so a ±50 mV channel next to a ±5 V one is as
+ *  tall as it, and the axis never jumps with the signal. */
+function chanRange(ch) {
+  const c = state.channels[ch], sw = state.sweep;
+  return (c && c.range_volts) || (sw && sw.ranges && sw.ranges[ch]) || 5;
 }
 
-/** Vertical scale in scope view: the largest enabled range, full height —
- *  a scope's screen is its input range, so the axis never jumps with the
- *  signal. */
-function scopeSpan() {
-  let span = 0;
-  enabledChannels().forEach((ch) => { span = Math.max(span, state.channels[ch].range_volts); });
-  return span || 5;
+/** The input volts at the middle of a channel's screen. The ADC sees the
+ *  input plus the analogue offset, so its window at the input is ±range less
+ *  the offset; a server whose volts are input volts says so with each
+ *  channel's input_window. An older one sends the ADC's own volts, which sit
+ *  on ±range about 0. */
+function chanCentre(ch) {
+  const c = state.channels[ch], sw = state.sweep;
+  if (c && c.input_window) return (c.input_window[0] + c.input_window[1]) / 2;
+  if (!c && sw && sw.offsets && sw.offsets[ch]) return -sw.offsets[ch];
+  return 0;
+}
+
+/** The channel the left axis reads in: the trigger source, whose scale the
+ *  level marker uses, or with no trigger the first channel on. */
+function axisChannel(cfg) {
+  if (cfg && cfg.mode !== 'none') return cfg.source;
+  return enabledChannels()[0] || null;
 }
 
 function dragValue(kind, fallback) {
@@ -667,7 +1094,6 @@ function drawScope() {
 
   const cfg = state.sweepCfg;
   const sw = state.sweep;
-  const span = scopeSpan();
   const tdiv = cfg ? cfg.time_per_div : (sw ? sw.time_per_div : 1e-3);
   const sweepS = tdiv * DIV_X;
   const pos = dragValue('position', cfg ? cfg.position : 50);
@@ -675,8 +1101,12 @@ function drawScope() {
   // stopped trace pans and zooms with the controls, as on a digital scope.
   const tLeft = -pos / 100 * sweepS;
   const x = (t) => pad.l + (t - tLeft) / sweepS * pw;
-  const y = (v) => pad.t + ph / 2 - (v / span) * (ph / 2);
-  state.geom = { pad, pw, ph, span };
+  const y = (v, range, mid) => pad.t + ph / 2 - ((v - mid) / range) * (ph / 2);
+  // The trigger markers live on the source channel's scale.
+  const srcRange = cfg ? chanRange(cfg.source) : 5;
+  const srcCentre = cfg ? chanCentre(cfg.source) : 0;
+  state.geom = { pad, pw, ph, srcRange, srcCentre };
+  const axisCh = axisChannel(cfg);
 
   const seg = (x0, y0, x1, y1) => {
     ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
@@ -705,13 +1135,19 @@ function drawScope() {
     seg(cx - 3, py, cx + 3, py);
   }
 
-  // axis labels
-  ctx.fillStyle = '#666'; ctx.font = '10px system-ui'; ctx.textAlign = 'right';
+  // axis labels: in the axis channel's volts and colour (every channel has
+  // its own scale, listed in the legend), or in divisions with no channel
+  ctx.font = '10px system-ui'; ctx.textAlign = 'right';
+  ctx.fillStyle = axisCh ? COLORS[CHANNELS.indexOf(axisCh)] : '#666';
+  ctx.globalAlpha = axisCh ? 0.75 : 1;
   for (let j = 0; j <= DIV_Y; j++) {
-    const v = span * (1 - 2 * j / DIV_Y);
-    ctx.fillText(fmtVolts(v), pad.l - 6, pad.t + ph * j / DIV_Y + 3);
+    const f = 1 - 2 * j / DIV_Y;
+    ctx.fillText(axisCh ? fmtVolts(chanCentre(axisCh) + chanRange(axisCh) * f)
+                        : `${f * DIV_Y / 2} div`,
+                 pad.l - 6, pad.t + ph * j / DIV_Y + 3);
   }
-  ctx.textAlign = 'center';
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = '#666'; ctx.textAlign = 'center';
   const every = pw / DIV_X < 58 ? 2 : 1;
   for (let i = 0; i <= DIV_X; i += every) {
     const t = tLeft + sweepS * i / DIV_X;
@@ -723,10 +1159,12 @@ function drawScope() {
   ctx.save();
   ctx.beginPath(); ctx.rect(pad.l, pad.t, pw, ph); ctx.clip();
   if (sw) {
+    if (!state.online) ctx.globalAlpha = 0.3;     // stale: greyed, not live
     enabledChannels().filter((ch) => sw.traces[ch]).forEach((ch) => {
       const tr = sw.traces[ch];
       const n = tr.min.length;
       if (!n) return;
+      const range = chanRange(ch), mid = chanCentre(ch);
       const step = n > 1 ? (sw.t_end_s - sw.t_start_s) / (n - 1) : 0;
       ctx.strokeStyle = COLORS[CHANNELS.indexOf(ch)];
       ctx.lineWidth = 1.3;
@@ -737,7 +1175,7 @@ function drawScope() {
       // and a one-sample glitch still reaches the screen either way.
       for (let i = 0; i < n; i++) {
         const px = x(sw.t_start_s + i * step);
-        const hi = y(tr.max[i]), lo = y(tr.min[i]);
+        const hi = y(tr.max[i], range, mid), lo = y(tr.min[i], range, mid);
         if (i === 0) ctx.moveTo(px, hi); else ctx.lineTo(px, hi);
         if (lo !== hi) ctx.lineTo(px, lo);
       }
@@ -750,7 +1188,7 @@ function drawScope() {
   if (cfg && cfg.mode !== 'none') {
     const col = COLORS[CHANNELS.indexOf(cfg.source)] || '#ccc';
     const lvl = dragValue('level', cfg.level);
-    const rawY = y(lvl);
+    const rawY = y(lvl, srcRange, srcCentre);
     const ly = Math.min(pad.t + ph, Math.max(pad.t, rawY));
     const off = rawY !== ly;
     if (!off) {
@@ -783,24 +1221,43 @@ function drawScope() {
   }
 
   // corner status
-  const key = state.sweepState ? state.sweepState.indicator : (state.open ? 'stop' : null);
+  const key = !state.online ? 'offline'
+    : state.sweepState ? state.sweepState.indicator : (state.open ? 'stop' : null);
   const ind = key && INDICATOR[key];
+  let cornerX = pad.l + pw - 6;                 // the badges' right edge
   if (ind) {
     ctx.font = 'bold 11px system-ui';
     const tw = ctx.measureText(ind.text).width + 16;
-    const bx = pad.l + pw - tw - 6, by = pad.t + 6;
+    const bx = cornerX - tw, by = pad.t + 6;
     ctx.fillStyle = ind.bg; ctx.strokeStyle = ind.edge;
     ctx.fillRect(bx, by, tw, 18); ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, 17);
     const blink = key === 'wait' && Math.floor(Date.now() / 500) % 2;
     ctx.fillStyle = blink ? ind.bg : ind.fg; ctx.textAlign = 'center';
     ctx.fillText(ind.text, bx + tw / 2, by + 13);
+    cornerX = bx - 6;
+  }
+  // Over range, beside it: a clipped channel's flat top is its range, not
+  // its signal, and its measurements read low.
+  const clipped = sw ? enabledChannels().filter((ch) => sw.traces[ch] && overRange(sw, ch)) : [];
+  if (clipped.length) {
+    ctx.font = 'bold 11px system-ui';
+    let text = `${clipped.join(' ')} over range`;
+    // Too narrow a plot for every name: say how many; the legend names them.
+    if (cornerX - ctx.measureText(text).width - 16 < pad.l + 4) text = `${clipped.length} ch over range`;
+    const ow = ctx.measureText(text).width + 16;
+    const ox = cornerX - ow, oy = pad.t + 6;
+    ctx.fillStyle = '#7a1414'; ctx.strokeStyle = '#e44';
+    ctx.fillRect(ox, oy, ow, 18); ctx.strokeRect(ox + 0.5, oy + 0.5, ow - 1, 17);
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
+    ctx.fillText(text, ox + ow / 2, oy + 13);
   }
 
   // readout, bottom-left inside the graticule
   if (cfg) {
     const arrow = { RISING: '↑', FALLING: '↓', RISING_OR_FALLING: '↕',
                     ABOVE: '>', BELOW: '<' }[cfg.direction] || '';
-    const parts = [`${fmtSI(span / (DIV_Y / 2), 'V')}/div`, `${fmtSI(tdiv, 's')}/div`];
+    const parts = [`${fmtSI(tdiv, 's')}/div`];
+    if (axisCh) parts.unshift(`${axisCh} ${fmtSI(chanRange(axisCh) / (DIV_Y / 2), 'V')}/div`);
     if (cfg.mode !== 'none') {
       parts.push(`${cfg.source} ${arrow} ${fmtVolts(dragValue('level', cfg.level))}`);
     }
@@ -808,10 +1265,18 @@ function drawScope() {
     ctx.fillText(parts.join('   '), pad.l + 8, pad.t + ph - 8);
   }
 
-  if (!sw) {
+  if (!state.online) {
+    ctx.fillStyle = '#f99'; ctx.font = '13px system-ui'; ctx.textAlign = 'center';
+    ctx.fillText(sw ? 'stale — the server has stopped answering'
+                    : 'the server does not answer',
+                 pad.l + pw / 2, pad.t + ph / 2 - 14);
+  } else if (!sw) {
+    // Running with nothing to show yet, e.g. normal mode before its first
+    // trigger: "press Run" under a Wait indicator would contradict it.
     ctx.fillStyle = '#555'; ctx.font = '13px system-ui'; ctx.textAlign = 'center';
-    ctx.fillText(state.open ? 'press Run to start the scope'
-                            : 'connect the scope to begin',
+    ctx.fillText(sweepRunning() ? 'waiting for the first sweep'
+                 : state.open ? 'press Run to start the scope'
+                              : 'connect the scope to begin',
                  pad.l + pw / 2, pad.t + ph / 2 - 14);
   }
 }
@@ -823,58 +1288,97 @@ function pointerAt(ev) {
   return { px: ev.clientX - r.left, py: ev.clientY - r.top };
 }
 
+/** Pointer travel, along the marker's axis, below which a press is a click,
+ *  not a drag: a click on a marker must not move it (and re-arm). */
+const DRAG_SLOP_PX = 3;
+
+/** The level (source channel volts) at a height, unclamped and unrounded. */
+function levelAt(py, g) {
+  return (g.pad.t + g.ph / 2 - py) / (g.ph / 2) * g.srcRange + g.srcCentre;
+}
+
+/** The trigger position (% of the screen) at an x, unclamped and unrounded. */
+function positionAt(px, g) {
+  return (px - g.pad.l) / g.pw * 100;
+}
+
+/** Where a marker is drawn: the level is pinned to the edge when it is off
+ *  the source channel's window. */
+function shownMarker(kind, value, g) {
+  const c = g.srcCentre, r = g.srcRange;
+  return kind === 'level' ? Math.max(c - r, Math.min(c + r, value)) : value;
+}
+
 function hitMarker(px, py) {
   const cfg = state.sweepCfg, g = state.geom;
   if (state.view !== 'scope' || !cfg || cfg.mode === 'none' || !g || !state.open) return null;
-  const { pad, pw, ph, span } = g;
+  const { pad, pw, ph, srcRange, srcCentre } = g;
   const tx = pad.l + pw * cfg.position / 100;
   if (Math.abs(px - tx) <= 9 && py >= pad.t - 14 && py <= pad.t + 6) return 'position';
-  const rawY = pad.t + ph / 2 - (cfg.level / span) * (ph / 2);
-  const ly = Math.min(pad.t + ph, Math.max(pad.t, rawY));
+  const ly = pad.t + ph / 2
+    - ((shownMarker('level', cfg.level, g) - srcCentre) / srcRange) * (ph / 2);
   const onFlag = px >= pad.l + pw && px <= pad.l + pw + 28 && Math.abs(py - ly) <= 9;
   const onLine = px >= pad.l && px <= pad.l + pw && Math.abs(py - ly) <= 5;
   return onFlag || onLine ? 'level' : null;
 }
 
+/** Start a marker drag. Nothing moves yet: the marker keeps its offset from
+ *  the pointer, so grabbing it a few pixels off does not make it jump. */
+function dragStart(kind, px, py) {
+  const g = state.geom, value = state.sweepCfg[kind];
+  const at = kind === 'level' ? levelAt(py, g) : positionAt(px, g);
+  state.drag = { kind, value, start: kind === 'level' ? py : px,
+                 grab: at - shownMarker(kind, value, g), moved: false };
+}
+
 function dragTo(px, py) {
-  const { pad, pw, ph, span } = state.geom;
-  if (state.drag.kind === 'level') {
-    const v = (pad.t + ph / 2 - py) / (ph / 2) * span;
-    const clamped = Math.max(-span, Math.min(span, v));
-    state.drag.value = roundTo(clamped, niceStep(span));
-    $('t-level').value = state.drag.value;
+  const d = state.drag, g = state.geom;
+  if (!g) return;
+  if (!d.moved && Math.abs((d.kind === 'level' ? py : px) - d.start) <= DRAG_SLOP_PX) return;
+  d.moved = true;
+  if (d.kind === 'level') {
+    // On the source's own scale, in the level box's step. One step inside
+    // its window (±range less any offset): at its edge the trigger can
+    // never fire.
+    const r = g.srcRange, c = g.srcCentre, step = niceStep(r), lim = r - step;
+    const v = levelAt(py, g) - d.grab;
+    d.value = roundTo(Math.max(c - lim, Math.min(c + lim, v)), step);
+    $('t-level').value = d.value;
   } else {
-    const p = Math.max(0, Math.min(100, (px - pad.l) / pw * 100));
-    state.drag.value = Math.round(p);
-    $('tb-pos').value = state.drag.value;
-    $('tb-pos-val').textContent = `${state.drag.value} %`;
+    const p = Math.max(0, Math.min(100, positionAt(px, g) - d.grab));
+    d.value = Math.round(p);
+    $('tb-pos').value = d.value;
+    $('tb-pos-val').textContent = `${d.value} %`;
   }
   drawPlot();
 }
 
 function wirePlotDragging() {
   const canvas = $('plot');
+  // The position slider also sets state.drag while it slides; only a drag
+  // that began on the canvas (it has a start) belongs to these handlers.
+  const onCanvas = () => state.drag && state.drag.start !== undefined;
   canvas.addEventListener('pointerdown', (ev) => {
     const { px, py } = pointerAt(ev);
     const kind = hitMarker(px, py);
     if (!kind) return;
     ev.preventDefault();
     canvas.setPointerCapture(ev.pointerId);
-    state.drag = { kind, value: state.sweepCfg[kind] };
-    dragTo(px, py);
+    dragStart(kind, px, py);
+    drawPlot();
   });
   canvas.addEventListener('pointermove', (ev) => {
     const { px, py } = pointerAt(ev);
-    if (state.drag) { dragTo(px, py); return; }
+    if (onCanvas()) { dragTo(px, py); return; }
     const kind = hitMarker(px, py);
     canvas.style.cursor = kind === 'level' ? 'ns-resize'
       : kind === 'position' ? 'ew-resize' : '';
   });
   const finish = (commit) => {
-    if (!state.drag) return;
-    const { kind, value } = state.drag;
+    if (!onCanvas()) return;
+    const { kind, value, moved } = state.drag;
     state.drag = null;
-    if (commit && state.sweepCfg && value !== state.sweepCfg[kind]) {
+    if (commit && moved && state.sweepCfg && value !== state.sweepCfg[kind]) {
       sweepSet({ [kind]: value }, kind === 'level' ? 'trigger level' : 'trigger position');
     } else {
       syncSweepControls(true);
@@ -885,124 +1389,60 @@ function wirePlotDragging() {
   canvas.addEventListener('pointercancel', () => finish(false));
 }
 
-/* ------------------------------------------------------------ streaming */
+/* ------------------------------------------------------- a foreign stream */
 
-function streamParams() {
-  return {
-    rate: Number($('s-rate').value),
-    downsample: Number($('s-ratio').value),
-    mode: $('s-mode').value,
-    window: Number($('s-window').value),
-  };
-}
-
-async function refreshPlan() {
-  const p = streamParams();
-  const result = await api('stream-plan', {
-    rate: p.rate, downsample: p.downsample, mode: p.mode,
-    duration: Number($('r-duration').value) || 0,
-  });
-  const host = $('plan');
-  if (!result.ok) { host.textContent = result.error || ''; return; }
-
-  const pr = result.projection;
-  const warnings = result.warnings || [];
-  const lines = [
-    `<b>${(pr.samples_per_second_per_channel).toLocaleString()}</b> S/s per channel`
-      + ` × ${pr.channels} ch → <b>${fmtBytes(pr.bytes_per_second)}</b>`,
-    `<b>${pr.gb_per_day.toFixed(2)} GB/day</b>`
-      + (pr.total_gb ? ` · this run: <b>${pr.total_gb.toFixed(2)} GB</b>` : '')
-      + ` · free: ${result.free_gb} GB`,
-  ];
-  if (pr.aggregated) {
-    lines.push('Aggregate keeps the min and max of every bin — full glitch '
-             + 'sensitivity at the reduced rate.');
-  }
-  warnings.forEach((wtext) => lines.push('⚠ ' + wtext));
-  host.innerHTML = lines.join('<br>');
-  host.className = 'plan' + (warnings.length ? ' bad' : '');
-}
-
-async function startStream() {
-  const p = streamParams();
-  state.window_s = p.window;
-  say('starting stream…', 'busy');
-  const result = await api('stream-start', {
-    rate: p.rate, downsample: p.downsample, mode: p.mode, window: p.window,
-  }, true);
-  if (check(result, 'stream')) say('streaming');
-  refresh();
-}
-
+/** The only streaming control left on the page: stopping one started from the
+ *  CLI, which would otherwise block DAQ and Scope with no way out from here.
+ *  Not offered while it records — stopping would end someone's recording. */
 async function stopStream() {
-  say('stopping…', 'busy');
+  say('stopping the stream…', 'busy');
   const result = await api('stream-stop', {}, true);
-  if (check(result, 'stop')) say('stopped');
-  state.traces = {};
+  if (check(result, 'stop stream')) say('stream stopped');
   refresh();
-}
-
-/* ------------------------------------------------------------ recording */
-
-async function startRecording() {
-  say('starting recording…', 'busy');
-  const result = await api('record-start', {
-    name: $('r-name').value || 'stream',
-    duration: Number($('r-duration').value) || 0,
-    format: $('r-format').value,
-    note: $('r-note').value || '',
-  }, true);
-  if (check(result, 'record')) say('recording');
-  refresh();
-}
-
-async function stopRecording() {
-  say('finishing recording…', 'busy');
-  const result = await api('record-stop', {}, true);
-  if (check(result, 'stop recording')) {
-    const r = result.recording || {};
-    say(`saved ${r.mb_written || 0} MB` +
-        (r.chunks_dropped ? ` — ${r.chunks_dropped} chunks dropped` : ''));
-  }
-  refresh();
-  loadRecordings();
-}
-
-async function loadRecordings() {
-  const result = await api('recordings');
-  const host = $('recordings');
-  if (!result.ok) { host.textContent = result.error || ''; return; }
-  const list = result.recordings || [];
-  host.innerHTML = list.length
-    ? list.slice(0, 12).map((r) =>
-        `${r.name} — ${r.mb} MB <span class="sub">${r.modified}</span>`).join('<br>')
-    : 'none yet';
 }
 
 /* ------------------------------------------------------------- poll loop */
 
-let lastStreamMeasurements = {};
-
 async function refresh() {
-  const st = await api('status');
-  if (!st.ok) { say(st.error || 'unreachable', 'err'); return; }
+  const asked = Date.now();
+  const st = await api('status', {}, false, POLL_TIMEOUT_MS);
+  // One miss stays quiet (a blip); the second says Offline (noteContact).
+  if (!noteContact(st)) { if (!state.online) sayOffline(); return; }
+  // Any answer is contact, a failed status too: the server is there.
+  if (!state.online) goOnline();
+  if (!st.ok) { say(st.error || 'status failed', 'err'); return; }
 
+  const wasOpen = state.open;
   state.open = !!st.open;
   const stream = st.stream || {};
   const rec = st.recorder || {};
   state.streaming = !!stream.running;
   state.recording = !!rec.recording;
-  if (st.sweep) renderSweepState(st.sweep);
+  if (st.sweep) renderSweepState(st.sweep, asked);
   if (st.daq) renderDaqState(st.daq);
 
   // Follow the instrument: show the controls for the mode it is actually in.
-  if (state.streaming && state.view !== 'roll') {
-    state.view = 'roll'; applyView();
-  } else if (sweepRunning() && state.view !== 'scope') {
-    state.view = 'scope'; applyView();
-  } else if (state.daqState && state.daqState.running
-             && state.view !== 'daq' && state.view !== 'files') {
-    state.view = 'daq'; applyView();
+  // Files is left alone — someone browsing is not in the way of anything.
+  // A status asked for before the view last changed is older than that
+  // choice (it can still say the scope runs, though going to DAQ just
+  // stopped it) and must not overrule it.
+  if (state.view !== 'files' && asked >= state.viewPickedAt) {
+    if (sweepRunning() && state.view !== 'scope') {
+      state.view = 'scope'; applyView();
+    } else if (daqRunning() && state.view !== 'daq') {
+      state.view = 'daq'; applyView();
+    }
+  }
+
+  const banner = $('streambanner');
+  banner.hidden = !state.streaming;
+  if (state.streaming) {
+    $('streamtext').textContent = state.recording
+      ? 'A stream is recording (started from the CLI). DAQ and Scope are blocked '
+        + 'until it is stopped there.'
+      : 'A stream is running (started from the CLI). DAQ and Scope cannot start '
+        + 'until it stops.';
+    $('btn-stream-stop').hidden = state.recording;
   }
 
   const ident = st.identity;
@@ -1033,60 +1473,57 @@ async function refresh() {
       + (rec.chunks_dropped ? ` · ${rec.chunks_dropped} dropped` : '');
   }
 
-  const stats = stream.stats || {};
-  $('recstats').innerHTML = state.recording || rec.path
-    ? `${rec.path ? rec.path.split(/[\\/]/).pop() : ''}<br>`
-      + `written ${rec.mb_written || 0} MB · queue ${rec.queue_depth || 0}`
-      + ` (peak ${rec.queue_peak || 0}) · dropped ${rec.chunks_dropped || 0}`
-      + (rec.stopped_reason ? `<br>${rec.stopped_reason}` : '')
-    : 'not recording';
-
-  if (state.streaming) {
-    const frac = stats.capture_fraction;
-    const pct = frac == null ? '—' : (frac * 100).toFixed(1) + '%';
-    sayLive(`streaming · ${Math.round(stats.measured_rate_hz || 0).toLocaleString()}`
-        + ` S/s/ch · captured ${pct}`
-        + (stats.dropped_estimate ? ` · ~${stats.dropped_estimate} lost` : ''),
-        frac != null && frac < 0.98 ? 'err' : null);
-  }
-
-  lastStreamMeasurements = stream.measurements || {};
   renderMeasurementTable();
-  if (state.streaming) await refreshTraces();
   drawPlot();
-}
-
-async function refreshTraces() {
-  const result = await api('stream-traces', { max_points: 900 });
-  if (result.ok) {
-    state.traces = result.traces || {};
-    if (result.window_s) state.window_s = result.window_s;
-  }
+  // The plan depends on the connection: cost it again when that changes,
+  // including the first status after load (the scope may already be open).
+  // And on the channels, which another client (the dashboard) may change:
+  // the size per file and the mixed-range warning follow them.
+  const chans = JSON.stringify(((st.device && st.device.channels) || [])
+    .map((c) => [c.channel, c.enabled, c.range, c.analogue_offset]));
+  const chansChanged = chans !== state.planChannels;
+  state.planChannels = chans;
+  if ((state.open !== wasOpen || chansChanged) && state.view === 'daq') refreshDaqPlan();
 }
 
 function renderMeasurementTable() {
   const body = $('measure').querySelector('tbody');
   body.innerHTML = '';
   const scope = state.view === 'scope';
-  const m = scope ? ((state.sweep && state.sweep.measurements) || {})
-                  : lastStreamMeasurements;
+  const data = shownData();
+  const m = (data && data.measurements) || {};
+  // DAQ records noise as often as signals, so it reports the AC part (std)
+  // where Scope reports a frequency.
   const cols = scope
     ? [['vpp', 'p-p'], ['mean', 'mean'], ['rms', 'rms'], ['freq_hz', 'freq']]
-    : [['min', 'min'], ['max', 'max'], ['mean', 'mean'], ['rms', 'rms']];
-  const shown = scope ? enabledChannels() : Object.keys(m).sort();
+    : [['vpp', 'p-p'], ['mean', 'mean'], ['rms', 'rms'], ['std', 'ac rms']];
+  const shown = enabledChannels();
   shown.forEach((ch) => {
     const v = m[ch];
     if (!v) return;
+    const clip = overRange(data, ch);
+    const rail = railed(data, ch);
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td style="color:${COLORS[CHANNELS.indexOf(ch)]}">${ch}</td>`
+    tr.innerHTML = `<td style="color:${COLORS[CHANNELS.indexOf(ch)]}">${ch}`
+      + `${clip ? '<span class="over-text">⚠</span>' : ''}</td>`
       + cols.map(([key]) => {
-        const val = v[key];
-        const text = val == null ? '—'
-          : key === 'freq_hz' ? fmtFreq(val) : fmtVolts(val);
-        return `<td class="num">${text}</td>`;
+        const marked = clip && key !== 'freq_hz' && v[key] != null;
+        return `<td class="num${marked ? ' clip' : ''}">${measText(key, v[key], clip, rail)}</td>`;
       }).join('');
-    if (scope) tr.title = `min ${fmtVolts(v.min)} · max ${fmtVolts(v.max)}`
-      + (v.period_s ? ` · period ${fmtSI(v.period_s, 's')}` : '');
+    const tips = [];
+    if (clip) tips.push(overTitle(data, ch));
+    if (scope) {
+      // Clipping keeps order, so the min shown is the true min, clipped. Above
+      // the window's middle (0 V with no offset) only the top rail can have
+      // moved it, so the true one is no lower; at or below it, no higher.
+      // The max the other way round.
+      const mid = centreOf(data, ch);
+      const lo = clip ? (v.min > mid ? '≥ ' : '≤ ') : '';
+      const hi = clip ? (v.max < mid ? '≤ ' : '≥ ') : '';
+      tips.push(`min ${lo}${fmtVolts(v.min)} · max ${hi}${fmtVolts(v.max)}`
+        + (v.period_s ? ` · period ${fmtSI(v.period_s, 's')}` : ''));
+    }
+    if (tips.length) tr.title = tips.join('\n');
     body.appendChild(tr);
   });
   if (body.children.length) {
@@ -1256,6 +1693,7 @@ function drawXY(canvas, cfg) {
     ctx.strokeStyle = s.color || '#8cf';
     ctx.lineWidth = s.width || 1.2;
     ctx.globalAlpha = s.alpha == null ? 1 : s.alpha;
+    ctx.setLineDash(s.dash || []);
     ctx.beginPath();
     let started = false;
     for (let i = 0; i < s.max.length; i++) {
@@ -1269,6 +1707,7 @@ function drawXY(canvas, cfg) {
     }
     ctx.stroke();
     ctx.globalAlpha = 1;
+    ctx.setLineDash([]);
   });
   ctx.restore();
 }
@@ -1281,18 +1720,39 @@ function seriesColor(label, index) {
 
 /* ------------------------------------------------------------------- DAQ */
 
-function daqParams() {
+/** The last number each DAQ box held. An empty or half-typed box ('', '-')
+ *  reads as '' and Number('') is 0: a cleared Level armed the run at 0 V, and
+ *  a cleared Acquisitions box ran until stopped. Such a box gets its last
+ *  value back instead, as the Scope level box does. */
+const daqLastGood = {};
+const DAQ_NUMBER_BOXES = ['d-rate', 'd-bits', 'd-files', 'd-level', 'd-pre'];
+
+/** A box's number, or its last good one. The box itself is rewritten only
+ *  when `commit` (its own change event) or when the user is not in it: a
+ *  background re-plan, after a status poll saw another client's
+ *  channel-set, must not replace a '-' on its way to '-0.25'. */
+function daqNumber(id, commit = false) {
+  const box = $(id);
+  const v = box.valueAsNumber;
+  if (Number.isFinite(v)) { daqLastGood[id] = v; return v; }
+  const keep = id in daqLastGood ? daqLastGood[id] : Number(box.defaultValue) || 0;
+  if (commit || box !== document.activeElement) box.value = String(keep);
+  return keep;
+}
+
+/** `commit` (a Start) shows in every box what is sent, focused or not. */
+function daqParams(commit = false) {
   const trig = document.querySelector('#d-trigger .seg-btn[aria-checked="true"]');
   const p = {
-    bits: Number($('d-bits').value),
-    rate: Number($('d-rate').value),
-    files: Number($('d-files').value),
+    bits: daqNumber('d-bits', commit),
+    rate: daqNumber('d-rate', commit),
+    files: daqNumber('d-files', commit),
     name: $('d-name').value || 'run',
     trigger: trig ? trig.dataset.mode : 'off',
     source: $('d-source').value || 'A',
     direction: $('d-dir-edge').value,
-    level: Number($('d-level').value) || 0,
-    pretrigger: Number($('d-pre').value) || 0,
+    level: daqNumber('d-level', commit),
+    pretrigger: daqNumber('d-pre', commit),
   };
   const dir = $('d-dir').value.trim();
   if (dir) p.directory = dir;
@@ -1325,10 +1785,20 @@ async function refreshDaqPlan() {
 
 async function startDaq() {
   say('starting the run…', 'busy');
-  const result = await api('daq-start', daqParams(), true);
+  // preview is a setting the server keeps between runs: after another
+  // client's preview:false run, this page's runs drew nothing.
+  const result = await api('daq-start', { ...daqParams(true), preview: true }, true);
   if (check(result, 'DAQ')) {
+    // Count afresh from this run, in case the server restarted while this
+    // tab was hidden (one too old to send an epoch cannot say so). The last
+    // acquisition stays drawn until this run's first lands: the server holds
+    // none for a new run, so "the latest" is nothing until then.
+    state.daqId = -1;
     renderDaqState(result.daq);
-    say('recording');
+    // An event, as 'run stopped' is. The run ends by itself, so
+    // renderDaqState replaces it then with how it ended.
+    state.daqStarted = !!(result.daq && result.daq.running);
+    say('run started');
   }
   pollDaqSoon();
 }
@@ -1343,7 +1813,13 @@ async function stopDaq() {
 
 function renderDaqState(st) {
   if (!st) return;
+  checkEpoch('daq', st);
   state.daqState = st;
+  if (state.daqStarted && !st.running) {
+    state.daqStarted = false;             // nothing else replaces 'run started'
+    if (st.error) sayLive(`DAQ: ${st.error}`, 'err');
+    else sayLive(st.stopped_reason || 'run finished');
+  }
   const running = !!st.running;
   const target = st.files_target ? `/${st.files_target}` : '';
   let progress = '';
@@ -1374,31 +1850,46 @@ function renderDaqState(st) {
   lines.push(`${st.free_gb} GB free`);
   if (st.error) lines.push('⚠ ' + st.error);
   (st.warnings || []).forEach((wtext) => lines.push('⚠ ' + wtext));
+  // The run's tally, per channel: the files say so too, but only one by one.
+  const over = Object.entries(st.overflow_files || {}).filter(([, n]) => n > 0);
+  if (over.length) {
+    const of = ` of ${st.files_written} file${st.files_written === 1 ? '' : 's'}`;
+    lines.push(`<b class="over">OVER</b> past its range, so clipped: `
+      + over.map(([ch, n]) => `<b>${ch}</b> in ${n}${of}`).join(', ')
+      + ' — choose a larger range');
+  }
   const host = $('d-status');
   host.innerHTML = lines.join('<br>');
-  host.className = 'plan' + (st.error || (st.warnings || []).length ? ' bad' : '');
+  host.className = 'plan' + (st.error || (st.warnings || []).length || over.length ? ' bad' : '');
   renderButtons();
 }
 
 let daqTimer = null;
+let daqFetchedAt = 0;
 
 async function pollDaq() {
   clearTimeout(daqTimer);
+  if (unseenWait(daqFetchedAt)) { daqTimer = setTimeout(pollDaq, UNSEEN_CHECK_MS); return; }
   const running = !!(state.daqState && state.daqState.running);
-  if (state.view === 'daq' && state.open && !document.hidden) {
-    const result = await api('daq-preview', { since: state.daqId, max_points: 1200 });
-    if (result.ok) {
+  if (state.view === 'daq' && state.open && state.online && !document.hidden) {
+    daqFetchedAt = Date.now();
+    const result = await api('daq-preview', { since: state.daqId, max_points: 1200 },
+                             false, POLL_TIMEOUT_MS);
+    if (noteContact(result) && result.ok) {
+      checkEpoch('daq', result.state);         // before taking its preview
       if (result.preview) {
+        // The new acquisition replaces the last outright: this is the wipe.
         state.daqPreview = result.preview;
         state.daqId = result.preview.id;
         renderMeasurementTable();
         renderLegend();
       }
       renderDaqState(result.state);
+      renderButtons();
       drawPlot();
     }
   }
-  daqTimer = setTimeout(pollDaq, running ? 400 : 1200);
+  daqTimer = setTimeout(pollDaq, !plotShown() ? UNSEEN_CHECK_MS : running ? 400 : 1200);
 }
 
 function pollDaqSoon() { clearTimeout(daqTimer); daqTimer = setTimeout(pollDaq, 50); }
@@ -1407,34 +1898,52 @@ function drawDaq() {
   const pv = state.daqPreview;
   const shown = enabledChannels();
   const time = [], spec = [];
+
+  // Overlays first, so the live acquisition draws on top of its benchmark.
+  state.overlays.forEach((ov) => {
+    (ov.channels || []).forEach((ch, j) => {
+      const dash = OVERLAY_DASH[j % OVERLAY_DASH.length];
+      const label = `${ov.label} · ${ch}`;
+      const t = ov.time && ov.time[ch];
+      if (t) time.push({ label, color: ov.color, dash, x0: 0, dx: t.dx,
+                         min: t.min, max: t.max, alpha: 0.85 });
+      const sp = ov.spectrum && ov.spectrum[ch];
+      if (sp) spec.push({ label, color: ov.color, dash, x: sp.f,
+                          min: sp.min, max: sp.max, alpha: 0.85 });
+    });
+  });
+
   if (pv) {
+    // Offline, the last acquisition is stale: greyed, so it cannot read as live.
+    const alpha = state.online ? 1 : 0.3;
     Object.keys(pv.time || {}).forEach((ch, i) => {
       if (shown.length && !shown.includes(ch)) return;
       const n = pv.time[ch].max.length;
       time.push({ label: ch, color: seriesColor(ch, i), x0: 0,
                   dx: n > 1 ? pv.duration_s / (n - 1) : 0,
-                  min: pv.time[ch].min, max: pv.time[ch].max });
+                  min: pv.time[ch].min, max: pv.time[ch].max, alpha });
     });
     Object.keys(pv.spectrum || {}).forEach((ch, i) => {
       if (shown.length && !shown.includes(ch)) return;
-      const s = pv.spectrum[ch];
-      spec.push({ label: ch, color: seriesColor(ch, i), x: s.f,
-                  min: s.min, max: s.max });
+      const sp = pv.spectrum[ch];
+      spec.push({ label: ch, color: seriesColor(ch, i), x: sp.f,
+                  min: sp.min, max: sp.max, alpha });
     });
     if ($('d-average').checked) {
       Object.keys(pv.average || {}).forEach((ch, i) => {
         if (shown.length && !shown.includes(ch)) return;
-        const s = pv.average[ch];
-        spec.push({ label: `${ch} mean`, color: seriesColor(ch, i), x: s.f,
-                    min: s.min, max: s.max, width: 2, alpha: 0.55 });
+        const sp = pv.average[ch];
+        spec.push({ label: `${ch} mean`, color: seriesColor(ch, i), x: sp.f,
+                    min: sp.min, max: sp.max, width: 2, alpha: 0.55 * alpha });
       });
     }
   }
   drawXY($('plot'), {
     series: time, fmtX: (v) => fmtSI(v, 's'), fmtY: fmtVolts,
     xLabel: 'time', yLabel: 'V',
-    empty: state.open ? 'press Start run — the last acquisition is drawn here'
-                      : 'connect the scope to begin',
+    empty: !state.online ? 'the server does not answer'
+      : state.open ? 'press Start run — each acquisition replaces the last here'
+                   : 'connect the scope to begin',
   });
   drawXY($('plot2'), {
     series: spec, logX: true, logY: true,
@@ -1442,20 +1951,272 @@ function drawDaq() {
     xLabel: 'frequency', yLabel: pv ? pv.units : 'V/√Hz',
     empty: 'the ASD of each acquisition appears here',
   });
+  const notes = [];
+  if (!state.online && pv) notes.push('<b>offline</b> — the last acquisition received, greyed');
   if (pv) {
-    $('plotnote').innerHTML =
-      `<b>${pv.file}</b> · ${pv.n_samples.toLocaleString()} samples at `
+    notes.push(`<b>${pv.file}</b> · ${pv.n_samples.toLocaleString()} samples at `
       + `${fmtSI(pv.fsamp, 'S/s')} · ${fmtSI(pv.duration_s, 's')} · `
       + `Welch 2^${Math.round(Math.log2(pv.nperseg))} = ${pv.nperseg.toLocaleString()} pts`
-      + (pv.average_n > 1 ? ` · mean of ${pv.average_n} shown thicker` : '');
+      + ($('d-average').checked && pv.average_n > 1
+        ? ` · mean of ${pv.average_n} shown thicker` : ''));
   }
+  if (state.overlays.length) {
+    notes.push(`${state.overlays.length} overlay${state.overlays.length === 1 ? '' : 's'}, dashed`);
+  }
+  $('plotnote').innerHTML = notes.join(' · ');
+}
+
+/* ------------------------------------------------------------ overlays */
+
+let overlaySeq = 0;
+/* A benchmark under the live updates: each acquisition wipes the last, an
+ * overlay stays until removed. Three kinds — a pinned acquisition (its reduced
+ * curves, frozen), a saved file (read back through the library), and a saved
+ * run's averaged ASD. All of them survive a reload. */
+
+function saveOverlays() {
+  try {
+    // Five significant figures is far below what a plot can show, and keeps
+    // a handful of 8-channel overlays inside the browser's storage quota.
+    localStorage.setItem(OVERLAY_KEY, JSON.stringify(state.overlays,
+      (k, v) => (typeof v === 'number' && Number.isFinite(v) ? Number(v.toPrecision(5)) : v)));
+  } catch (err) { /* private mode, or full: they last for this page only */ }
+}
+
+function loadOverlays() {
+  try {
+    const raw = localStorage.getItem(OVERLAY_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    // Anything malformed is dropped rather than allowed to break the plot.
+    state.overlays = Array.isArray(list)
+      ? list.filter((o) => o && typeof o.label === 'string'
+                     && Array.isArray(o.channels) && (o.time || o.spectrum))
+      : [];
+  } catch (err) { state.overlays = []; }
+  // Fresh ids on every load, and the counter past them, so a new overlay can
+  // never share an id with a stored one (✕ would remove both).
+  state.overlays.forEach((o, i) => { o.id = `ov-${i + 1}`; });
+  overlaySeq = state.overlays.length;
+}
+
+function nextOverlayColor() {
+  const used = new Set(state.overlays.map((o) => o.color));
+  return OVERLAY_COLORS.find((c) => !used.has(c))
+    || OVERLAY_COLORS[state.overlays.length % OVERLAY_COLORS.length];
+}
+
+function addOverlay(ov) {
+  overlaySeq += 1;
+  ov.id = `ov-${overlaySeq}`;
+  ov.color = nextOverlayColor();
+  state.overlays.push(ov);
+  saveOverlays();
+  renderOverlayList();
+  renderLegend();
+  renderButtons();
+  drawPlot();
+  say(`overlay added: ${ov.label}`);
+}
+
+function removeOverlay(id) {
+  state.overlays = state.overlays.filter((o) => o.id !== id);
+  saveOverlays();
+  renderOverlayList();
+  renderLegend();
+  renderButtons();
+  drawPlot();
+}
+
+function clearOverlays() {
+  state.overlays = [];
+  saveOverlays();
+  renderOverlayList();
+  renderLegend();
+  renderButtons();
+  drawPlot();
+}
+
+/** Welch length for an overlay: the live preview's, so a benchmark and the
+ *  acquisition it is compared with share a frequency resolution. */
+function overlayBits() {
+  const pv = state.daqPreview;
+  const bits = pv && pv.nperseg ? Math.round(Math.log2(pv.nperseg)) : 14;
+  return Math.max(6, Math.min(22, bits));
+}
+
+/** An overlay's name: its file, then the run folder that holds it. Every
+ *  1-file run of the default root name writes run_0.h5, so by the file alone
+ *  two benchmarks from different runs read the same in the legend. */
+function overlayName(path, file) {
+  const parts = String(path || '').split(/[\\/]/).filter(Boolean);
+  const name = file || parts[parts.length - 1] || '';
+  const folder = parts.length > 1 ? parts[parts.length - 2] : '';
+  return folder ? `${name} · ${folder}` : name;
+}
+
+function pinCurrent() {
+  const pv = state.daqPreview;
+  if (!pv) return;
+  const shown = enabledChannels();
+  let use = Object.keys(pv.time || {}).filter((ch) => !shown.length || shown.includes(ch));
+  if (!use.length) use = Object.keys(pv.time || {});
+  const time = {}, spectrum = {};
+  use.forEach((ch) => {
+    const t = pv.time[ch];
+    if (t) {
+      time[ch] = { dx: t.max.length > 1 ? pv.duration_s / (t.max.length - 1) : 0,
+                   min: t.min.slice(), max: t.max.slice() };
+    }
+    const sp = pv.spectrum && pv.spectrum[ch];
+    if (sp) spectrum[ch] = { f: sp.f.slice(), min: sp.min.slice(), max: sp.max.slice() };
+  });
+  addOverlay({ kind: 'pin', label: `pinned ${overlayName(pv.path, pv.file)}`, source: pv.path,
+               channels: use, time, spectrum });
+}
+
+/** Channels to read from a saved file: the live ones it has, else all of them. */
+function overlayChannels(available) {
+  const shown = enabledChannels();
+  const both = available.filter((ch) => shown.includes(ch));
+  return both.length ? both : available;
+}
+
+async function addFileOverlay(f) {
+  const available = (f.channels || []).map((ai) => (f.labels || {})[ai] || ai);
+  const channels = overlayChannels(available);
+  say(`reading ${f.name}…`, 'busy');
+  const common = { paths: f.path, channels: channels.join(','), max_points: 1200 };
+  const wave = await api('file-waveform', common);
+  const spec = await api('file-spectrum', { ...common, kind: 'asd',
+                                            nperseg_bits: overlayBits() });
+  if (!check(wave, 'overlay') || !check(spec, 'overlay')) return;
+  const time = {}, spectrum = {};
+  (wave.series || []).forEach((sr) => {
+    time[sr.channel] = { dx: sr.max.length > 1 ? sr.duration_s / (sr.max.length - 1) : 0,
+                         min: sr.min, max: sr.max };
+  });
+  (spec.series || []).forEach((sr) => {
+    spectrum[sr.channel] = { f: sr.f, min: sr.min, max: sr.max };
+  });
+  addOverlay({ kind: 'file', label: overlayName(f.path, f.name), source: f.path,
+               channels: Object.keys(spectrum).length ? Object.keys(spectrum) : channels,
+               time, spectrum });
+  $('ov-picker').hidden = true;
+}
+
+async function addRunOverlay(folder) {
+  say(`averaging ${folder.name}…`, 'busy');
+  const base = { dir: folder.path, kind: 'asd', nperseg_bits: overlayBits(),
+                 average: true, max_points: 1200 };
+  let spec = await api('file-spectrum', { ...base, channels: enabledChannels().join(',') });
+  if (spec.ok && !(spec.series || []).length) spec = await api('file-spectrum', base);
+  if (!check(spec, 'overlay')) return;
+  if (!(spec.series || []).length) { say(`${folder.name} has nothing to average`, 'err'); return; }
+  const spectrum = {};
+  let n = 0;
+  spec.series.forEach((sr) => {
+    spectrum[sr.channel] = { f: sr.f, min: sr.min, max: sr.max };
+    n = Math.max(n, sr.averaged || 0);
+  });
+  addOverlay({ kind: 'run', label: `${folder.name} · mean of ${n}`, source: folder.path,
+               channels: Object.keys(spectrum), time: null, spectrum });
+  $('ov-picker').hidden = true;
+}
+
+function renderOverlayList() {
+  const host = $('ov-list');
+  host.innerHTML = '';
+  if (!state.overlays.length) {
+    host.innerHTML = '<div class="empty">none — each acquisition replaces the last</div>';
+    return;
+  }
+  state.overlays.forEach((ov) => {
+    const row = document.createElement('div');
+    row.className = 'ov';
+    const key = document.createElement('span');
+    key.className = 'key';
+    key.style.borderTopColor = ov.color;
+    const name = document.createElement('span');
+    name.className = 'nm';
+    name.textContent = `${ov.label} · ${ov.channels.join('')}`
+      + (ov.kind === 'run' ? ' (ASD only)' : '');
+    name.title = ov.source || '';
+    const del = document.createElement('button');
+    del.className = 'ghost small';
+    del.textContent = '✕';
+    del.title = 'remove this overlay';
+    del.setAttribute('aria-label', `remove overlay ${ov.label}`);
+    del.addEventListener('click', () => removeOverlay(ov.id));
+    row.append(key, name, del);
+    host.appendChild(row);
+  });
+}
+
+async function openPicker(dir) {
+  const result = await api('files', { dir: dir || '' });
+  if (!check(result, 'files')) return;
+  state.picker = { dir: result.dir, listing: result };
+  $('ov-picker').hidden = false;
+  renderPicker();
+}
+
+function renderPicker() {
+  const lst = state.picker.listing;
+  const folders = $('ov-folders');
+  const files = $('ov-files');
+  folders.innerHTML = '';
+  files.innerHTML = '';
+  if (!lst) return;
+  $('ov-path').textContent = lst.dir ? `recordings / ${lst.dir}` : 'recordings';
+
+  if (lst.parent !== null && lst.parent !== undefined) {
+    const up = document.createElement('div');
+    up.className = 'frow folder';
+    up.innerHTML = '<span></span><span class="nm">..</span><span class="meta"></span>';
+    up.addEventListener('click', () => openPicker(lst.parent));
+    folders.appendChild(up);
+  }
+  (lst.folders || []).forEach((f) => {
+    const row = document.createElement('div');
+    row.className = 'frow folder';
+    row.innerHTML = `<span></span><span class="nm">${f.name}</span>`;
+    const avg = document.createElement('span');
+    avg.className = 'add';
+    avg.textContent = f.files ? `+ average of ${f.files}` : 'empty';
+    avg.title = 'overlay this run\'s averaged ASD';
+    if (f.files) {
+      avg.addEventListener('click', (ev) => { ev.stopPropagation(); addRunOverlay(f); });
+    }
+    row.appendChild(avg);
+    row.addEventListener('click', () => openPicker(f.path));
+    folders.appendChild(row);
+  });
+  if (!(lst.files || []).length) {
+    files.innerHTML = '<div class="empty">no HDF5 files here — open a run folder</div>';
+  }
+  (lst.files || []).forEach((f) => {
+    const row = document.createElement('div');
+    row.className = 'frow';
+    row.innerHTML = `<span class="add">+</span><span class="nm">${f.name}</span>`
+      + `<span class="meta">${fmtSI(f.fsamp, 'S/s')} · ${fmtSI(f.duration_s, 's')}</span>`;
+    row.title = 'overlay this file';
+    row.addEventListener('click', () => addFileOverlay(f));
+    files.appendChild(row);
+  });
 }
 
 function wireDaqControls() {
   $('btn-daq').addEventListener('click', startDaq);
   $('btn-daq-stop').addEventListener('click', stopDaq);
-  ['d-rate', 'd-bits', 'd-files', 'd-name', 'd-dir', 'd-level', 'd-pre'].forEach((id) =>
-    $(id).addEventListener('change', refreshDaqPlan));
+  $('btn-ov-pin').addEventListener('click', pinCurrent);
+  $('btn-ov-file').addEventListener('click', () => openPicker(state.picker.dir || ''));
+  $('btn-ov-close').addEventListener('click', () => { $('ov-picker').hidden = true; });
+  $('btn-ov-clear').addEventListener('click', clearOverlays);
+  ['d-name', 'd-dir'].forEach((id) => $(id).addEventListener('change', refreshDaqPlan));
+  DAQ_NUMBER_BOXES.forEach((id) => $(id).addEventListener('change', () => {
+    daqNumber(id, true);              // committed: an empty box gets its value back
+    refreshDaqPlan();
+  }));
   $('d-source').addEventListener('change', refreshDaqPlan);
   $('d-dir-edge').addEventListener('change', refreshDaqPlan);
   $('d-average').addEventListener('change', drawPlot);
@@ -1470,12 +2231,14 @@ function wireDaqControls() {
 
 /* ----------------------------------------------------------------- files */
 
-async function loadFolder(dir) {
+async function loadFolder(dir, keep = false) {
   const result = await api('files', { dir: dir || '' });
+  if (!result.ok && keep && dir) return loadFolder('', true);  // that folder has gone
   if (!result.ok) { say(`files: ${result.error}`, 'err'); return; }
+  const here = new Set((result.files || []).map((f) => f.path));
   state.files.dir = result.dir;
   state.files.listing = result;
-  state.files.selected = [];
+  state.files.selected = keep ? state.files.selected.filter((p) => here.has(p)) : [];
   renderFolder();
   renderFileChannels();
 }
@@ -1512,10 +2275,17 @@ function renderFolder() {
   (lst.files || []).forEach((f) => {
     const row = document.createElement('div');
     row.className = 'frow';
+    // DAQ files record which channels went over range (older files do not).
+    const pico = f.picoscope || {};
+    const over = (pico.channel_labels || []).filter((ch, i) => (pico.channel_overflow || [])[i]);
     row.innerHTML = `<input type="checkbox"><span class="nm">${f.name}</span>`
       + `<span class="meta">${f.n_samples.toLocaleString()} · `
-      + `${fmtSI(f.fsamp, 'S/s')} · ${fmtSI(f.duration_s, 's')} · ${f.mb} MB</span>`;
+      + `${fmtSI(f.fsamp, 'S/s')} · ${fmtSI(f.duration_s, 's')} · ${f.mb} MB`
+      + `${over.length ? ` · <span class="over-text">⚠ ${over.join(' ')} over range</span>` : ''}</span>`;
+    if (over.length) row.title = `${over.join(', ')} went past ${over.length === 1 ? 'its' : 'their'} range in this file: clipped`;
     const box = row.querySelector('input');
+    box.checked = state.files.selected.includes(f.path);
+    row.classList.toggle('on', box.checked);
     const toggle = (on) => {
       row.classList.toggle('on', on);
       const i = state.files.selected.indexOf(f.path);
@@ -1695,10 +2465,16 @@ function wireScopeControls() {
     $('tb-div').add(new Option(`${fmtSI(t, 's')}/div`, String(t)));
   });
 
-  $('view-scope').addEventListener('click', () => setView('scope'));
-  $('view-roll').addEventListener('click', () => setView('roll'));
   $('view-daq').addEventListener('click', () => setView('daq'));
-  $('view-files').addEventListener('click', () => setView('files'));
+  $('view-scope').addEventListener('click', () => setView('scope'));
+  // Files toggles: a second press goes back to the mode the instrument is in
+  // now, else to whichever was showing. Back to DAQ by habit would stop a
+  // scope someone else started meanwhile; back to Scope would be refused
+  // during a DAQ run and leave the operator stuck in Files.
+  $('view-files').addEventListener('click', () => {
+    if (state.view !== 'files') { setView('files'); return; }
+    setView(sweepRunning() ? 'scope' : daqRunning() ? 'daq' : state.lastMode);
+  });
   $('btn-run').addEventListener('click', () => runScope(selectedMode()));
   $('btn-single').addEventListener('click', () => runScope('single'));
   $('btn-halt').addEventListener('click', stopScope);
@@ -1719,8 +2495,12 @@ function wireScopeControls() {
   $('t-auto').addEventListener('change', (ev) =>
     sweepSet({ auto_ms: Number(ev.target.value) }, 'auto timeout'));
   $('t-level').addEventListener('change', (ev) => {
-    const v = Number(ev.target.value);
-    if (Number.isFinite(v)) sweepSet({ level: v }, 'trigger level');
+    // valueAsNumber is NaN for an empty box and for half-typed input ('-'),
+    // where Number('') is 0 and would move the trigger to 0 V. Put the
+    // current level back instead.
+    const v = ev.target.valueAsNumber;
+    if (!Number.isFinite(v)) { syncSweepControls(true); return; }
+    sweepSet({ level: v }, 'trigger level');
   });
   $('tb-div').addEventListener('change', (ev) =>
     sweepSet({ time_per_div: Number(ev.target.value) }, 'timebase'));
@@ -1736,6 +2516,22 @@ function wireScopeControls() {
     state.drag = null;
     sweepSet({ position: Number(ev.target.value) }, 'trigger position');
   });
+  // A slide released where it began fires no change event, and the drag it
+  // left behind would keep the page deaf to the server's settings. Compare
+  // with the knob's own value when the slide began, not the server's: that
+  // can be 33.3 % (from the CLI) where the knob can only show 33.
+  let slideFrom = null;
+  $('tb-pos').addEventListener('pointerdown', (ev) => { slideFrom = ev.target.value; });
+  const slideEnded = () => {
+    const d = state.drag;
+    if (d && d.kind === 'position' && d.start === undefined
+        && $('tb-pos').value === slideFrom) {
+      state.drag = null;
+      drawPlot();
+    }
+  };
+  $('tb-pos').addEventListener('pointerup', slideEnded);
+  $('tb-pos').addEventListener('blur', slideEnded);
 
   wirePlotDragging();
   wireDaqControls();
@@ -1746,21 +2542,22 @@ function boot() {
   buildChannels();
   wireScopeControls();
   loadCommands();
-  loadRecordings();
+  loadOverlays();
+  renderOverlayList();
 
   $('btn-open').addEventListener('click', async () => {
     say('connecting…', 'busy');
     const result = await api('open', {}, true);
     if (check(result, 'connect')) say('connected');
-    refresh(); refreshPlan(); pollSweepSoon();
+    refresh(); refreshDaqPlan(); pollSweepSoon(); pollDaqSoon();
   });
   $('btn-close').addEventListener('click', async () => {
-    await api('close', {}, true); say('disconnected'); state.traces = {}; refresh();
+    // A close can be refused (a run still finishing a transfer): say why.
+    const result = await api('close', {}, true);
+    if (check(result, 'disconnect')) say('disconnected');
+    refresh();
   });
-  $('btn-stream').addEventListener('click', startStream);
   $('btn-stream-stop').addEventListener('click', stopStream);
-  $('btn-record').addEventListener('click', startRecording);
-  $('btn-record-stop').addEventListener('click', stopRecording);
 
   $('btn-siggen').addEventListener('click', async () => {
     const result = await api('siggen', {
@@ -1774,12 +2571,6 @@ function boot() {
     if (check(result, 'siggen')) say('generator off');
   });
 
-  ['s-rate', 's-ratio', 's-mode', 'r-duration'].forEach((id) =>
-    $(id).addEventListener('change', refreshPlan));
-  $('s-window').addEventListener('change', () => {
-    state.window_s = Number($('s-window').value);
-  });
-
   CHANNELS.forEach((ch) => {
     const opt = document.createElement('option');
     opt.value = ch; opt.textContent = ch;
@@ -1791,18 +2582,21 @@ function boot() {
     if (!document.hidden) pollSweepSoon();
   });
 
-  // The last view this browser used; refresh() overrides it if the
-  // instrument is busy in the other mode.
-  if (readStoredView() === 'roll') state.view = 'roll';
+  // DAQ is what opens; refresh() brings up Scope instead if a sweep is running.
   applyView();
   refresh();
-  refreshPlan();
   pollSweep();
   pollDaq();
   // Poll rather than hold a stream open: a scope frame is a few thousand
   // floats, and polling degrades gracefully when the tab is hidden. Same
-  // approach as every non-video pane in the DAQ panel.
-  setInterval(() => { if (!document.hidden) refresh(); }, 700);
+  // approach as every non-video pane in the DAQ panel. One status at a time:
+  // against a hung server they would otherwise pile up to the timeout.
+  let refreshing = false;
+  setInterval(async () => {
+    if (document.hidden || refreshing) return;
+    refreshing = true;
+    try { await refresh(); } finally { refreshing = false; }
+  }, 700);
 }
 
 boot();

@@ -12,6 +12,9 @@
   <b>PicoScope 4824A</b>
   <span class="sub" id="identity">not connected</span>
   <span id="usbwarn" class="badge warn-badge" hidden></span>
+  <!-- In every view: what is on screen is the last thing the server sent. -->
+  <span id="offline" class="badge off-badge" hidden
+        title="The server has stopped answering; what is shown is the last it sent">offline</span>
   <span class="status" id="status">idle</span>
 </header>
 
@@ -19,24 +22,21 @@
   <button id="btn-open">Connect</button>
   <button id="btn-close" class="ghost" disabled>Disconnect</button>
   <span class="sep"></span>
-  <!-- The device does one acquisition at a time, so the two views are two
-       modes of the instrument, not two tabs onto the same data. -->
+  <!-- Two modes of one instrument, which runs one acquisition at a time.
+       DAQ is what the scope is for, so it is first and it is what opens. -->
   <div class="seg" role="radiogroup" aria-label="Acquisition mode">
-    <button type="button" class="seg-btn" id="view-scope" role="radio"
-            aria-checked="true"
-            title="Triggered sweeps: a repetitive signal stands still, like a bench scope">Scope</button>
-    <button type="button" class="seg-btn" id="view-roll" role="radio"
-            aria-checked="false"
-            title="Continuous streaming: long monitoring and recording to disk">Roll</button>
     <button type="button" class="seg-btn" id="view-daq" role="radio"
-            aria-checked="false"
+            aria-checked="true"
             title="Record fixed-length acquisitions as usphere-DAQ HDF5 files">DAQ</button>
-    <button type="button" class="seg-btn" id="view-files" role="radio"
+    <button type="button" class="seg-btn" id="view-scope" role="radio"
             aria-checked="false"
-            title="Browse saved files: waveforms, ASD, averages">Files</button>
+            title="Triggered sweeps: a repetitive signal stands still, like a bench scope">Scope</button>
   </div>
+  <!-- A viewer, not a mode: it never takes the instrument away from anything. -->
+  <button type="button" class="ghost viewbtn" id="view-files" aria-pressed="false"
+          title="Browse saved files: waveforms, ASD, averages, comparisons">Files</button>
   <span class="sep"></span>
-  <span class="group" data-view="scope">
+  <span class="group" data-view="scope" hidden>
     <button id="btn-run" disabled title="Sweep continuously">Run</button>
     <button id="btn-single" class="ghost" disabled title="Capture one triggered sweep, then stop">Single</button>
     <button id="btn-halt" class="ghost" disabled>Stop</button>
@@ -44,14 +44,7 @@
     <button id="btn-save-sweep" class="ghost" disabled
             title="Write the sweep on screen, every sample, to the recordings folder">Save sweep</button>
   </span>
-  <span class="group" data-view="roll" hidden>
-    <button id="btn-stream" disabled>Start stream</button>
-    <button id="btn-stream-stop" class="ghost" disabled>Stop stream</button>
-    <span class="sep"></span>
-    <button id="btn-record" class="warn" disabled>Record</button>
-    <button id="btn-record-stop" class="ghost" disabled>Stop recording</button>
-  </span>
-  <span class="group" data-view="daq" hidden>
+  <span class="group" data-view="daq">
     <button id="btn-daq" disabled title="Record the run described in the sidebar">Start run</button>
     <button id="btn-daq-stop" class="ghost" disabled>Stop</button>
     <span class="sep"></span>
@@ -65,6 +58,13 @@
   </span>
   <span class="grow"></span>
   <span class="sub" id="disk"></span>
+</div>
+
+<!-- The page no longer offers streaming, but the API still does. A stream
+     started from the CLI would block both modes without this saying why. -->
+<div id="streambanner" class="banner" hidden>
+  <span id="streamtext">a stream is running</span>
+  <button id="btn-stream-stop" class="ghost">Stop stream</button>
 </div>
 
 <div id="recpill" class="recpill" hidden>
@@ -81,7 +81,7 @@
 
   <aside>
 
-    <details open data-view="scope,roll,daq">
+    <details open data-view="daq,scope">
       <summary>Channels</summary>
       <div id="channels" class="channels"></div>
     </details>
@@ -91,7 +91,7 @@
       <div id="f-channels" class="channels"></div>
     </details>
 
-    <details open data-view="scope">
+    <details open data-view="scope" hidden>
       <summary>Trigger</summary>
       <div class="seg seg-wide" id="t-mode" role="radiogroup" aria-label="Trigger mode">
         <button type="button" class="seg-btn" data-mode="auto" role="radio"
@@ -129,7 +129,7 @@
         level (right edge) or the trigger point (top edge).</div>
     </details>
 
-    <details open data-view="scope">
+    <details open data-view="scope" hidden>
       <summary>Timebase</summary>
       <div class="grid">
         <label>Time / div <select id="tb-div"></select></label>
@@ -152,14 +152,14 @@
       <div id="tb-plan" class="plan"></div>
     </details>
 
-    <details open data-view="daq" hidden>
+    <details open data-view="daq">
       <summary>Acquisition</summary>
       <div class="grid">
         <label>Sample rate (Hz)
           <input id="d-rate" type="number" value="10000" min="1" step="1000">
         </label>
         <label>Samples = 2^N
-          <input id="d-bits" type="number" value="20" min="2" max="25" step="1">
+          <input id="d-bits" type="number" value="16" min="2" max="25" step="1">
         </label>
         <label class="span2"><span>Record <span class="val" id="d-length"></span></span></label>
         <label>Acquisitions
@@ -174,7 +174,7 @@
       <div id="d-plan" class="plan"></div>
     </details>
 
-    <details data-view="daq" hidden>
+    <details data-view="daq">
       <summary>Trigger (optional)</summary>
       <div class="seg seg-wide" id="d-trigger" role="radiogroup" aria-label="DAQ trigger">
         <button type="button" class="seg-btn" data-mode="off" role="radio"
@@ -200,12 +200,34 @@
       </div>
     </details>
 
-    <details open data-view="daq" hidden>
+    <details open data-view="daq">
       <summary>Run</summary>
       <div id="d-status" class="plan"></div>
       <div class="row">
-        <label class="sub"><input type="checkbox" id="d-average" checked>
-          overlay the run's averaged ASD</label>
+        <label class="sub"><input type="checkbox" id="d-average">
+          also show the run's averaged ASD</label>
+      </div>
+    </details>
+
+    <details open data-view="daq">
+      <summary>Overlays</summary>
+      <div class="sub">Each acquisition replaces the last on the plot. An overlay
+        stays put while they do — a benchmark to compare against.</div>
+      <div class="row">
+        <button id="btn-ov-pin" class="ghost" disabled
+                title="Freeze the acquisition on screen as an overlay">+ Pin current</button>
+        <button id="btn-ov-file" class="ghost"
+                title="Overlay a saved file, or the averaged ASD of a saved run">+ Add file…</button>
+        <button id="btn-ov-clear" class="ghost" disabled>Clear</button>
+      </div>
+      <div id="ov-list" class="ovlist"></div>
+      <div id="ov-picker" class="picker" hidden>
+        <div class="pickhead">
+          <span id="ov-path" class="sub"></span>
+          <button id="btn-ov-close" class="ghost small" title="close">✕</button>
+        </div>
+        <div id="ov-folders" class="filelist"></div>
+        <div id="ov-files" class="filelist"></div>
       </div>
     </details>
 
@@ -242,77 +264,7 @@
       <div id="f-plan" class="plan"></div>
     </details>
 
-    <details open data-view="roll" hidden>
-      <summary>Streaming</summary>
-      <div class="grid">
-        <label>Raw rate
-          <select id="s-rate">
-            <option value="1000">1 kS/s</option>
-            <option value="10000">10 kS/s</option>
-            <option value="100000">100 kS/s</option>
-            <option value="1000000" selected>1 MS/s</option>
-            <option value="2000000">2 MS/s</option>
-            <option value="5000000">5 MS/s</option>
-            <option value="10000000">10 MS/s</option>
-          </select>
-        </label>
-        <label>Downsample
-          <select id="s-ratio">
-            <option value="1">1 — every sample</option>
-            <option value="10">10</option>
-            <option value="100">100</option>
-            <option value="1000" selected>1000</option>
-            <option value="10000">10 000</option>
-            <option value="20000">20 000</option>
-            <option value="100000">100 000</option>
-          </select>
-        </label>
-        <label>Mode
-          <select id="s-mode">
-            <option value="AGGREGATE" selected>Aggregate (min/max)</option>
-            <option value="DECIMATE">Decimate</option>
-            <option value="AVERAGE">Average</option>
-            <option value="NONE">None — full rate</option>
-          </select>
-        </label>
-        <label>View window
-          <select id="s-window">
-            <option value="5">5 s</option>
-            <option value="10" selected>10 s</option>
-            <option value="30">30 s</option>
-            <option value="60">1 min</option>
-            <option value="300">5 min</option>
-          </select>
-        </label>
-      </div>
-      <div id="plan" class="plan"></div>
-    </details>
 
-    <details open data-view="roll" hidden>
-      <summary>Recording</summary>
-      <div class="grid">
-        <label>Name <input id="r-name" value="stream"></label>
-        <label>Duration
-          <select id="r-duration">
-            <option value="0" selected>until stopped</option>
-            <option value="60">1 minute</option>
-            <option value="600">10 minutes</option>
-            <option value="3600">1 hour</option>
-            <option value="28800">8 hours</option>
-            <option value="86400">1 day</option>
-            <option value="604800">1 week</option>
-          </select>
-        </label>
-        <label>Format
-          <select id="r-format">
-            <option value="hdf5" selected>HDF5 (.h5)</option>
-            <option value="raw">Raw int16 (.bin)</option>
-          </select>
-        </label>
-        <label>Note <input id="r-note" placeholder="optional"></label>
-      </div>
-      <div id="recstats" class="sub"></div>
-    </details>
 
     <details>
       <summary>Signal generator</summary>
@@ -337,15 +289,11 @@
         into an input to exercise the whole acquisition chain.</div>
     </details>
 
-    <details open data-view="scope,roll,daq">
+    <details open data-view="daq,scope">
       <summary>Measurements</summary>
       <table id="measure"><tbody></tbody></table>
     </details>
 
-    <details>
-      <summary>Recordings on disk</summary>
-      <div id="recordings" class="sub"></div>
-    </details>
 
     <details>
       <summary>Command reference</summary>

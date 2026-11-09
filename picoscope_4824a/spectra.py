@@ -32,6 +32,13 @@ NPERSEG_BITS_MAX = 22
 
 KINDS = ("asd", "psd")
 
+#: Most points per curve a plotting read returns (file-waveform,
+#: file-spectrum, stream-traces): well above any screen's width, as for
+#: sweep-trace. Uncapped, asking for every point of a long file or a long
+#: stream window built tens or hundreds of MB of JSON and held the
+#: whole process while it did. The files keep every sample.
+MAX_PLOT_POINTS = 8192
+
 
 def welch_psd(data, fsamp: float, nperseg_bits: int = DEFAULT_NPERSEG_BITS) -> tuple:
     """``(f, Pxx, nperseg)`` — Welch PSD in V²/Hz, as the usphere viewer takes it."""

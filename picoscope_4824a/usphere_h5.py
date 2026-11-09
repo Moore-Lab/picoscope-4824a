@@ -28,7 +28,9 @@ stored against a coarser LSB than its own hardware resolution. For mixed ranges
 that is a real loss, so :func:`rails_for` reports it and the DAQ session warns
 rather than letting it pass unnoticed. Each channel's own range is also written
 into the ``PicoScope`` module, which the usphere reader ignores and this one
-uses to reconstruct exactly.
+uses to reconstruct exactly. The counts are input volts: a channel's analogue
+offset is taken out of its row (and recorded in the module), widening the
+rails when its window would not fit them.
 """
 
 from __future__ import annotations
@@ -86,20 +88,56 @@ def counts_to_volts(counts, voltage_min: float, voltage_max: float) -> np.ndarra
     return np.asarray(counts).astype(np.float64) * lsb
 
 
-def rails_for(ranges: dict) -> tuple:
+def rails_for(ranges: dict, offsets: Optional[dict] = None) -> tuple:
     """``(voltage_min, voltage_max, note)`` for channels on the given ranges.
 
     The schema carries one range for the file, so the widest wins. *note* is
     None when every channel shares a range, and otherwise says which channels
     lose resolution by how much — a ±100 mV channel written against ±5 V rails
     keeps about 5 bits fewer than the hardware gave it.
+
+    *offsets* (label -> analogue offset, volts) widen it: the file holds input
+    volts, and a channel's ADC window at the input is ±range less its offset,
+    so the rails must reach range + |offset| for nothing to clip. Moving the
+    rails instead would not help: usphere's reader takes only their span. The
+    note then gives each channel's own loss, and is None when none comes to a
+    twentieth of a bit.
     """
     if not ranges:
         return -5.0, 5.0, None
-    span = max(ranges.values())
+    offsets = {ch: abs(float(o)) for ch, o in (offsets or {}).items()
+               if o and ch in ranges}
+    plain = span = max(ranges.values())
+    reach = max(v + offsets.get(ch, 0.0) for ch, v in ranges.items())
+    widened = reach > span
+    span = max(span, reach)
     note = None
     narrower = {ch: v for ch, v in ranges.items() if v < span}
-    if narrower:
+    # Each channel's own cost: widening for one offset costs the others more.
+    # Below a twentieth of a bit it is not worth a warning.
+    lost = {ch: float(np.log2(span / v)) for ch, v in narrower.items()}
+    lost = {ch: b for ch, b in lost.items() if b >= 0.05}
+    if widened:
+        if lost:
+            parts = [f"{ch} with about {b:.1f} bits" for ch, b in sorted(lost.items())]
+            each = (" and ".join(parts) if len(parts) < 3
+                    else ", ".join(parts[:-1]) + " and " + parts[-1])
+            # Only the offsets that push past the widest range widen the
+            # rails; an offset whose window still fits costs nothing.
+            wideners = sorted(ch for ch, v in ranges.items()
+                              if v + offsets.get(ch, 0.0) > plain)
+            these = "that offset" if len(wideners) == 1 else "those offsets"
+            remedy = (f"set {these} to 0 to avoid it"
+                      if min(ranges.values()) == plain else
+                      f"with {these} at 0 the rails are ±{plain:g} V, and only "
+                      f"channels on one range lose nothing")
+            note = (
+                f"analogue offset on {', '.join(wideners)}: the file "
+                f"holds input volts, so its rails widen to ±{span:g} V to fit "
+                f"the offset window, and it stores {each} less resolution "
+                f"than the hardware gave. The schema allows only one voltage "
+                f"range per file; {remedy}.")
+    elif narrower:
         worst = min(narrower.values())
         bits = float(np.log2(span / worst))
         note = (
@@ -209,6 +247,14 @@ def scale_counts(scope_range_volts: float, voltage_min: float,
     from . import ps4000a as ps
     lsb = (voltage_max - voltage_min) / (2 ** ADC_BITS)
     return (scope_range_volts / ps.MAX_ADC) / lsb
+
+
+def offset_counts(offset_volts: float, voltage_min: float,
+                  voltage_max: float) -> float:
+    """An analogue offset in the file's counts: what to subtract from a row
+    scaled by :func:`scale_counts` so that it reads input volts."""
+    lsb = (voltage_max - voltage_min) / (2 ** ADC_BITS)
+    return float(offset_volts) / lsb
 
 
 # --- reading ---------------------------------------------------------------

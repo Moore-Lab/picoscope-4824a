@@ -24,6 +24,11 @@ What it fakes, and how honestly:
   rises with the channel index) plus Gaussian noise, scaled into its configured
   range. If the signal generator is on, channel A carries *its* waveform
   instead — so a simulated loopback behaves like a real one.
+* **Front end.** As ps4000aSetChannel documents, the ADC sees the input plus
+  the analogue offset; AC coupling takes out the input's DC first. Samples
+  past the range clip at full scale and set the channel's overflow bit, in
+  block captures and in streaming alike. Offsets beyond the datasheet's
+  limits are refused with the driver's error.
 * **Timing.** Streaming delivers samples paced by the wall clock at the
   configured rate, in overview-buffer-sized batches, exactly as the driver does.
   Ask for more than the USB link could carry and it drops samples and reports
@@ -37,6 +42,9 @@ What it fakes, and how honestly:
   pre-trigger index; with no auto timer it waits until cancelled. The trigger
   is ideal — it fires on the noise-free signal, as if the hardware hysteresis
   were wider than the noise — so a triggered display holds perfectly still.
+  The threshold is held in ADC counts converted with the source's range and
+  offset when it was set, as the device holds it, so a later range change
+  moves it.
   Captures are paced to the wall clock, so a 1 s sweep takes 1 s.
 """
 
@@ -45,17 +53,26 @@ from __future__ import annotations
 import math
 import threading
 import time
+from dataclasses import replace
 from time import perf_counter
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 
 from . import ps4000a as ps
 from .ps4000a import (Channel, Coupling, PicoError, RatioMode, Range,
                       ThresholdDirection, WaveType)
-from .scope import Capture, CaptureCancelled, ChannelConfig, TriggerConfig
+from .scope import (Capture, CaptureCancelled, ChannelConfig, TriggerConfig,
+                    check_trigger_args)
 
 SIM_SERIAL = "SIM0/0001"
+
+
+def _offset_limit(voltage_range: Range) -> float:
+    """The 4824A datasheet's analogue offset limit for a range, in volts:
+    ±250 mV on 10-500 mV, ±2.5 V on 1-5 V, ±25 V on 10-50 V."""
+    v = voltage_range.volts
+    return 0.25 if v <= 0.5 else 2.5 if v <= 5.0 else 25.0
 
 
 class SimScope:
@@ -68,6 +85,8 @@ class SimScope:
             ch: ChannelConfig(ch, enabled=(ch is Channel.A)) for ch in Channel
         }
         self.trigger = TriggerConfig()
+        #: The threshold as the device holds it, in ADC counts.
+        self._threshold_adc = 0
         self._lock = threading.RLock()
 
         # streaming state
@@ -158,6 +177,11 @@ class SimScope:
                     voltage_range: Range = Range.R_5V,
                     analogue_offset: float = 0.0) -> None:
         self._require_open()
+        hi, lo = self.analogue_offset_limits(voltage_range, coupling)
+        # The driver judges the float32 it is sent, refuses, and changes nothing.
+        if not lo <= float(np.float32(analogue_offset)) <= hi:
+            raise PicoError(ps.PICO_INVALID_ANALOGUE_OFFSET, "ps4000aSetChannel",
+                            channel.label)
         self.channels[channel] = ChannelConfig(channel, enabled, coupling,
                                                voltage_range, analogue_offset)
 
@@ -170,19 +194,18 @@ class SimScope:
 
     def analogue_offset_limits(self, voltage_range: Range,
                                coupling: Coupling = Coupling.DC) -> tuple[float, float]:
-        limit = min(voltage_range.volts / 2, 2.5)
+        limit = _offset_limit(voltage_range)
         return limit, -limit
 
     # --- timebase ---------------------------------------------------------
 
     def max_sample_rate(self) -> float:
-        n = len(self.enabled_channels)
-        return float(ps.MAX_RATE_1_TO_4_CHANNELS if n <= 4
-                     else ps.MAX_RATE_5_TO_8_CHANNELS)
+        return ps.max_sample_rate(len(self.enabled_channels))
 
     def get_timebase(self, timebase: int, n_samples: int = 1000,
                      segment: int = 0) -> tuple[float, int]:
         self._require_open()
+        ps.check_timebase(timebase)                # as the device does
         interval = ps.timebase_to_interval_ns(timebase)
         if 1e9 / interval > self.max_sample_rate():
             raise PicoError(0x0E, "ps4000aGetTimebase2",
@@ -199,13 +222,19 @@ class SimScope:
             raise ValueError("sample_rate_hz must be positive")
         ideal = 1e9 / sample_rate_hz
         start = ps.interval_ns_to_timebase(ideal)
+        last_error: Optional[PicoError] = None
         for tb in range(max(0, start), max(0, start) + 8):
+            # The same test as the device's: exact interval, float64 slack.
+            if ps.timebase_to_interval_ns(tb) < ideal * (1.0 - 1e-12):
+                continue
             try:
                 interval, _ = self.get_timebase(tb, n_samples)
-            except PicoError:
+            except PicoError as exc:
+                last_error = exc
                 continue
-            if interval >= ideal - 1e-9:
-                return tb, interval
+            return tb, interval
+        if last_error is not None:
+            raise last_error
         raise PicoError(0x0E, "ps4000aGetTimebase2",
                         f"no timebase for {sample_rate_hz:g} Hz")
 
@@ -217,13 +246,43 @@ class SimScope:
                            delay_samples: int = 0,
                            auto_trigger_ms: int = 1000) -> None:
         self._require_open()
+        check_trigger_args(threshold_volts, delay_samples, auto_trigger_ms)
+        # Counts on the source's range and offset now, as the driver sends
+        # them: a later range change moves the level in volts, and .trigger
+        # keeps the volts asked for, as PicoScope4824A's does.
+        src = self.channels[source]
+        self._threshold_adc = ps.volts_to_adc(threshold_volts, src.voltage_range,
+                                              src.analogue_offset)
         self.trigger = TriggerConfig(enabled, source, threshold_volts, direction,
                                      delay_samples, auto_trigger_ms)
 
     # --- signal synthesis -------------------------------------------------
 
     def _clean_volts(self, channel: Channel, t: np.ndarray) -> np.ndarray:
-        """The noise-free signal on *channel* at times *t*, in volts."""
+        """The noise-free signal *channel*'s ADC sees at times *t*, in volts:
+        the input, less its DC if AC-coupled, plus the analogue offset."""
+        return self._input_volts(channel, t) + self._front_shift(channel)
+
+    def _front_shift(self, channel: Channel) -> float:
+        """What the front end adds to the input: offset, minus DC on AC."""
+        cfg = self.channels[channel]
+        shift = cfg.analogue_offset
+        if cfg.coupling is Coupling.AC:
+            shift -= self._input_dc(channel)
+        return shift
+
+    def _input_dc(self, channel: Channel) -> float:
+        """The input's DC level, its mean over time: what AC coupling blocks."""
+        period = self._source_period(channel)
+        if period is None:                          # generator white noise
+            return self._siggen["offset_v"]
+        if math.isinf(period):                      # a constant level
+            return float(self._input_volts(channel, np.zeros(1))[0])
+        t = (np.arange(4096) + 0.5) * (period / 4096)   # one period, midpoints
+        return float(np.mean(self._input_volts(channel, t)))
+
+    def _input_volts(self, channel: Channel, t: np.ndarray) -> np.ndarray:
+        """The noise-free signal at *channel*'s input at times *t*, in volts."""
         if channel is Channel.A and self._siggen["on"]:
             amp = self._siggen["amplitude_vpp"] / 2.0
             freq = self._siggen["frequency_hz"]
@@ -245,14 +304,17 @@ class SimScope:
         return 1.0 / (100.0 * (int(channel) + 1))
 
     def _waveform(self, channel: Channel, n: int, t0: float,
-                  interval_s: float) -> np.ndarray:
-        """Synthetic ADC counts for *n* samples of *channel* starting at *t0*."""
+                  interval_s: float) -> tuple[np.ndarray, bool]:
+        """Synthetic ADC counts for *n* samples of *channel* starting at *t0*,
+        and whether any was past the range (the driver's overflow bit)."""
         full = self.channels[channel].voltage_range.volts
         t = t0 + np.arange(n, dtype=np.float64) * interval_s
         volts = self._clean_volts(channel, t)
         volts = volts + np.random.normal(0.0, full * 0.002, n)
-        counts = np.clip(volts / full * ps.MAX_ADC, -ps.MAX_ADC, ps.MAX_ADC)
-        return counts.astype(np.int16)
+        raw = volts / full * ps.MAX_ADC
+        over = bool(np.any(np.abs(raw) > ps.MAX_ADC))
+        counts = np.clip(raw, -ps.MAX_ADC, ps.MAX_ADC)
+        return counts.astype(np.int16), over
 
     # --- trigger search -----------------------------------------------------
 
@@ -268,18 +330,30 @@ class SimScope:
         """
         ch, level, direction = trig.source, trig.threshold_volts, trig.direction
         period = self._source_period(ch)
+        # Constant through the search, and a period's mean on AC: taken once,
+        # not again at every bisection step.
+        shift = self._front_shift(ch)
+
+        def clean(t):
+            return self._input_volts(ch, t) + shift
 
         if period is None:                          # generator white noise
             amp = self._siggen["amplitude_vpp"] / 2.0
-            off = self._siggen["offset_v"]
-            if not (off - amp < level < off + amp):
-                return None
+            mid = self._siggen["offset_v"] + shift
+            lo, hi = mid - amp, mid + amp
             # Noise crosses any level inside its span almost at once. (The
             # capture draws fresh noise, so it will not show this exact edge.)
-            return t_from + float(np.random.uniform(0.0, 1e-4))
+            soon = t_from + float(np.random.uniform(0.0, 1e-4))
+            # ABOVE and BELOW are levels, not edges: met by every sample from
+            # the start when the whole span is past the level.
+            if direction is ThresholdDirection.ABOVE:
+                return None if level >= hi else t_from if level < lo else soon
+            if direction is ThresholdDirection.BELOW:
+                return None if level <= lo else t_from if level > hi else soon
+            return soon if lo < level < hi else None
 
         if math.isinf(period):                      # a constant level
-            v = float(self._clean_volts(ch, np.array([t_from]))[0])
+            v = float(clean(np.array([t_from]))[0])
             if direction is ThresholdDirection.ABOVE:
                 return t_from if v > level else None
             if direction is ThresholdDirection.BELOW:
@@ -291,7 +365,7 @@ class SimScope:
             horizon = min(horizon, limit_s)
         n = int(min(200_000, max(64, 4096 * horizon / period)))
         t = t_from + np.linspace(0.0, horizon, n)
-        v = self._clean_volts(ch, t)
+        v = clean(t)
 
         def rising(a, b):
             return (a < level) & (b >= level)
@@ -306,7 +380,7 @@ class SimScope:
             i = int(hits[0])
             if i == 0:
                 return t_from
-            return self._bisect(ch, t[i - 1], t[i], lambda x: x > level)
+            return self._bisect(clean, t[i - 1], t[i], lambda x: x > level)
         if direction is ThresholdDirection.BELOW:
             hits = np.nonzero(v < level)[0]
             if not hits.size:
@@ -314,7 +388,7 @@ class SimScope:
             i = int(hits[0])
             if i == 0:
                 return t_from
-            return self._bisect(ch, t[i - 1], t[i], lambda x: x < level)
+            return self._bisect(clean, t[i - 1], t[i], lambda x: x < level)
 
         a, b = v[:-1], v[1:]
         if direction is ThresholdDirection.FALLING:
@@ -328,15 +402,17 @@ class SimScope:
             return None
         i = int(hits[0])
         went_up = v[i] < level
-        return self._bisect(ch, t[i], t[i + 1],
+        return self._bisect(clean, t[i], t[i + 1],
                             (lambda x: x >= level) if went_up
                             else (lambda x: x <= level))
 
-    def _bisect(self, ch: Channel, lo: float, hi: float, fired) -> float:
-        """Earliest time in (lo, hi] where *fired* holds, to ~1e-15 of the span."""
+    @staticmethod
+    def _bisect(clean, lo: float, hi: float, fired) -> float:
+        """Earliest time in (lo, hi] where *fired* holds on ``clean(t)``,
+        to ~1e-15 of the span."""
         for _ in range(48):
             mid = 0.5 * (lo + hi)
-            if fired(float(self._clean_volts(ch, np.array([mid]))[0])):
+            if fired(float(clean(np.array([mid]))[0])):
                 hi = mid
             else:
                 lo = mid
@@ -360,7 +436,7 @@ class SimScope:
             if t_target is not None and now >= t_target:
                 return
             if deadline is not None and now >= deadline:
-                raise PicoError(0x3008, "capture_block",
+                raise PicoError(ps.PICO_TIMEOUT, "capture_block",
                                 f"no capture within {timeout_s:g} s "
                                 "(waiting on a trigger that never came?)")
             step = 0.005
@@ -377,7 +453,8 @@ class SimScope:
                       timebase: Optional[int] = None,
                       pre_trigger_samples: int = 0,
                       timeout_s: Optional[float] = 10.0,
-                      cancel: Optional[threading.Event] = None) -> Capture:
+                      cancel: Optional[threading.Event] = None,
+                      on_ready: Optional[Callable[[], None]] = None) -> Capture:
         self._require_open()
         active = self.enabled_channels
         if not active:
@@ -404,7 +481,12 @@ class SimScope:
         wait_s = 0.0
         if trig.enabled:
             auto_s = trig.auto_trigger_ms / 1000.0 if trig.auto_trigger_ms > 0 else None
-            t_hit = self._next_trigger(trig, t_armed, auto_s)
+            # The device compares counts, so the level in volts is the held
+            # threshold on the source's range now, whatever was asked for.
+            level = float(ps.adc_to_volts(
+                self._threshold_adc, self.channels[trig.source].voltage_range))
+            t_hit = self._next_trigger(replace(trig, threshold_volts=level),
+                                       t_armed, auto_s)
             if t_hit is not None:
                 t_ref, triggered = t_hit, True
             elif auto_s is not None:
@@ -420,18 +502,28 @@ class SimScope:
             t_ref = t_armed
 
         self._sleep_until(t_ref + post * dt, t_run, timeout_s, cancel)
+        if on_ready is not None:
+            on_ready()                  # collected; the "transfer" is below
 
         t_first = t_ref - pre * dt
-        counts = {ch.label: self._waveform(ch, n_samples, t_first, dt)
-                  for ch in active}
+        # The samples are made now, so these are the ranges they are taken on.
+        ranges = {ch: self.channels[ch].voltage_range for ch in active}
+        offsets = {ch: self.channels[ch].analogue_offset for ch in active}
+        made = {ch: self._waveform(ch, n_samples, t_first, dt) for ch in active}
+        counts = {ch.label: c for ch, (c, _) in made.items()}
+        # The same conversion as PicoScope4824A.capture_block's: input volts.
         volts = {ch.label: ps.adc_to_volts(counts[ch.label].astype(np.float32),
-                                           self.channels[ch].voltage_range)
+                                           ranges[ch], offsets[ch])
                  for ch in active}
-        return Capture(active, counts, volts, interval_ns, n_samples,
-                       {ch.label: False for ch in active},
+        # The driver's overflow word, decoded as PicoScope4824A decodes it.
+        overflow = _overflow_word(made)
+        over = {ch.label: bool(overflow & (1 << int(ch))) for ch in active}
+        return Capture(active, counts, volts, interval_ns, n_samples, over,
                        trigger_index=(pre - trig.delay_samples
                                       if trig.enabled else None),
-                       triggered=triggered, wait_s=wait_s, timebase=timebase)
+                       triggered=triggered, wait_s=wait_s, timebase=timebase,
+                       ranges={ch.label: r.volts for ch, r in ranges.items()},
+                       offsets={ch.label: o for ch, o in offsets.items()})
 
     # --- streaming --------------------------------------------------------
 
@@ -482,21 +574,27 @@ class SimScope:
         interval_s = self._interval_ns * 1e-9 * self._ratio
         t0 = self._t_stream + self._delivered * interval_s
 
+        made = {}
         for label, entry in self._buffers.items():
             ch = Channel[label]
-            samples = self._waveform(ch, n, t0, interval_s)
+            made[ch] = self._waveform(ch, n, t0, interval_s)
+            samples = made[ch][0]
             entry["max"][:n] = samples
             if entry["min"] is not None:
                 # An aggregated bin spans `ratio` raw samples, so its extremes
-                # sit a little outside the sampled value — mimic that spread.
-                spread = np.abs(samples // 20) + 8
+                # sit a little outside the sampled value — mimic that spread,
+                # sized by the input, not by the offset carried in the counts.
+                cfg = self.channels[ch]
+                shift = int(round(cfg.analogue_offset / cfg.voltage_range.volts
+                                  * ps.MAX_ADC))
+                spread = np.abs((samples.astype(np.int32) - shift) // 20) + 8
                 entry["min"][:n] = np.clip(samples.astype(np.int32) - spread,
                                            -ps.MAX_ADC, ps.MAX_ADC).astype(np.int16)
                 entry["max"][:n] = np.clip(samples.astype(np.int32) + spread,
                                            -ps.MAX_ADC, ps.MAX_ADC).astype(np.int16)
 
         self._delivered += n
-        callback(1, n, 0, 0, 0, 0, 0, None)
+        callback(1, n, 0, _overflow_word(made), 0, 0, 0, None)
         return ps.PICO_OK
 
     def stop(self) -> None:
@@ -577,6 +675,12 @@ class SimScope:
             "channel_count_note": "80 MS/s with 1-4 channels, 40 MS/s with 5-8",
             "on_usb2_port": False,
         }
+
+
+def _overflow_word(made: dict) -> int:
+    """The driver's overflow bit field: bit n set if channel n went past its
+    range. *made* maps channel to :meth:`SimScope._waveform`'s result."""
+    return sum(1 << int(ch) for ch, (_, over) in made.items() if over)
 
 
 def _wave(wave: WaveType, freq: float, t: np.ndarray) -> np.ndarray:
