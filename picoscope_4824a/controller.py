@@ -812,6 +812,15 @@ class ScopeController:
         return _stopped(clean, "the DAQ run", daq=self.daq.state())
 
     @command
+    def finish_daq(self) -> dict:
+        """End the run after the record under way: nothing captured is lost."""
+        with self._lock:
+            how, clean = self.daq.finish()
+        if how == "stopped":
+            return _stopped(clean, "the DAQ run", finishing=False, daq=self.daq.state())
+        return {"finishing": how == "finishing", "daq": self.daq.state()}
+
+    @command
     def daq_status(self) -> dict:
         return {"daq": self.daq.state()}
 

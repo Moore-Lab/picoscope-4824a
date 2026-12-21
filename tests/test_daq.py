@@ -173,6 +173,44 @@ def test_a_run_until_stopped_keeps_going_until_stopped(ctrl):
     assert not ctrl.daq.running
 
 
+def test_finish_files_the_record_under_way_then_ends_the_run(ctrl):
+    """daq-stop drops the record being captured; daq-finish keeps it. A run
+    stopped just after the event it was for needs those last seconds."""
+    # 2^16 samples at 10 kHz: 6.6 s a record, so finish lands mid-capture.
+    assert ctrl.start_daq(bits=16, rate=10_000.0, files=0, name="fin")["ok"]
+    wait_for(lambda: (ctrl.daq_status()["daq"]["capture"] or {}).get("elapsed_s", 0) > 1.0,
+             timeout=15)
+    out = ctrl.finish_daq()
+    assert out["ok"] and out["finishing"], out
+    state = ctrl.daq_status()["daq"]
+    assert state["running"] and state["finishing"]
+    assert state["files_written"] == 0, "the record under way is not filed yet"
+    wait_for(lambda: not ctrl.daq.running, timeout=20)
+    state = ctrl.daq_status()["daq"]
+    assert state["files_written"] == 1, "the record under way was filed"
+    assert state["stopped_reason"].startswith("finished — 1 file")
+    assert not state["finishing"]
+    assert os.path.isfile(os.path.join(state["directory"], "fin_0.h5"))
+    # The cap is the run's alone: the next run keeps its own file target.
+    assert ctrl.daq.config.n_files == 0
+    again = run_once(ctrl, bits=10, rate=50_000.0, files=2, name="next")
+    assert again["files_written"] == 2
+
+
+def test_finish_while_waiting_for_a_trigger_is_a_stop(ctrl):
+    assert ctrl.start_daq(bits=12, rate=50_000.0, files=0, name="trig",
+                          trigger="normal", level=3.0)["ok"]
+    wait_for(lambda: ctrl.daq_status()["daq"]["phase"] == "waiting")
+    out = ctrl.finish_daq()
+    assert out["ok"] and out["stopped"] and not out["finishing"]
+    assert not ctrl.daq.running
+
+
+def test_finish_with_no_run_does_nothing(ctrl):
+    out = ctrl.finish_daq()
+    assert out["ok"] and out["finishing"] is False
+
+
 def test_the_configuration_cannot_change_under_a_run(ctrl):
     """Every file in a run is supposed to have been taken the same way."""
     assert ctrl.start_daq(bits=14, rate=50_000.0, files=0, name="hold")["ok"]

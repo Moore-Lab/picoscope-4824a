@@ -235,7 +235,7 @@ recorded and it opens.
 
 ## Commands
 
-43 commands, grouped as the CLI groups them. `pico <command> --help` for any one of
+44 commands, grouped as the CLI groups them. `pico <command> --help` for any one of
 them, `pico describe --json` for the whole tree as machine-readable JSON.
 
 | Group | Commands |
@@ -245,7 +245,7 @@ them, `pico describe --json` for the whole tree as machine-readable JSON.
 | Trigger | `trigger-set` |
 | Block capture | `capture` `timebase` |
 | Scope (triggered sweeps) | `sweep-start` `sweep-stop` `sweep-set` `sweep-run` `sweep-trace` `sweep-save` |
-| DAQ mode | `daq-start` `daq-stop` `daq-status` `daq-plan` `daq-preview` |
+| DAQ mode | `daq-start` `daq-stop` `daq-finish` `daq-status` `daq-plan` `daq-preview` |
 | Recordings library | `files` `file-waveform` `file-spectrum` |
 | Streaming | `stream-start` `stream-stop` `stream-status` `stream-traces` `measure` `stream-plan` |
 | Recording | `record-start` `record-stop` `record-status` `recordings` |
@@ -343,7 +343,7 @@ panel's scope then stays disconnected after the script has finished, until you p
 
 ## Status
 
-Working against both the simulator and the panel: all 43 commands reachable from the CLI
+Working against both the simulator and the panel: all 44 commands reachable from the CLI
 and the web page, streaming validated at 1 MS/s, and recording verified end-to-end
 (channel A RMS 0.707 V for a 2 Vpp sine — exactly 1/√2, which pins the whole ADC-counts →
 volts → RMS path).

@@ -447,6 +447,15 @@ COMMANDS: tuple[Command, ...] = (
                "file leaves an empty folder.",
     ),
     Command(
+        name="daq-finish", group="daq", handler="finish_daq", mutates=True,
+        summary="End the run after the record under way: nothing is dropped.",
+        detail="daq-stop cancels the capture in progress and loses it. This "
+               "lets the record being captured (or written) finish and be "
+               "filed, then ends the run, so it takes up to one record's "
+               "duration. Waiting for a normal trigger there is no record "
+               "under way, so it stops at once.",
+    ),
+    Command(
         name="daq-status", group="daq", handler="daq_status",
         summary="Run progress: phase, files written, disk, the current record.",
         detail="overflow_files counts, per channel, the files in this run "

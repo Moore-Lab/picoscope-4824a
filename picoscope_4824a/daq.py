@@ -434,6 +434,8 @@ class DaqSession(AcquisitionLoop):
         self._psd_sum: dict = {}
         self._psd_n = 0
         self._phase = "idle"              # idle | waiting | acquiring | writing | error
+        #: finish(): the run ends once this many files are written (None: no cap)
+        self._stop_after: Optional[int] = None
         self._error: Optional[str] = None
         self._started_at: Optional[float] = None
         self._capture_started: Optional[float] = None
@@ -616,11 +618,39 @@ class DaqSession(AcquisitionLoop):
             self._gap_s = 0.0
             self._overflow_files = {label: 0 for label in plan.channels}
             self._extra_refused = set()
+            self._stop_after = None
             self._phase = "waiting" if cfg.trigger == "normal" else "acquiring"
             self._started_at = perf_counter()
             self._capture_started = None
             self._start_thread()
             return self.state()
+
+    def finish(self) -> tuple:
+        """End the run after the record under way, so nothing is dropped.
+
+        ``stop`` cancels the capture in progress and loses that record. For a
+        run stopped just after the event it was for (a sphere caught, a burst
+        done) those are the seconds that matter. The loop checks its file
+        target before each capture, so capping it one past the current index
+        lets the record being captured, or written, be filed, and the run then
+        ends as "finished". Called between two records that is at most one
+        more. Waiting for a normal trigger there is no record under way, and
+        one may never come, so that is a stop.
+
+        Returns ``(how, clean)``: how is "finishing", "stopped" or "idle";
+        clean is False only for a stop that timed out.
+        """
+        with self._lock:
+            if not self.running:
+                return "idle", True
+            waiting = self._phase == "waiting"
+            if not waiting:
+                cap = self._index + 1
+                self._stop_after = (cap if self._stop_after is None
+                                    else min(self._stop_after, cap))
+        if waiting:
+            return "stopped", self.stop(reason="stopped while waiting for a trigger")
+        return "finishing", True
 
     def _make_directory(self, cfg: DaqConfig) -> str:
         """Where this run's files go: one folder per run unless told otherwise.
@@ -694,6 +724,7 @@ class DaqSession(AcquisitionLoop):
                 "free_gb": round(free_bytes(self.recordings_dir) / 1e9, 2),
                 "error": self._error,
                 "stopped_reason": None if running else self._stopped_reason,
+                "finishing": bool(running and self._stop_after is not None),
                 "warnings": [plan.rails_note] if plan and plan.rails_note else [],
             }
 
@@ -751,10 +782,13 @@ class DaqSession(AcquisitionLoop):
                 cfg = replace(self._config)
                 plan = self._plan
                 index = self._index
-            if cfg.n_files and index >= cfg.n_files:
+                stop_after = self._stop_after
+            if ((cfg.n_files and index >= cfg.n_files)
+                    or (stop_after is not None and index >= stop_after)):
                 with self._lock:
+                    how = "done" if stop_after is None else "finished"
                     self._stopped_reason = (
-                        f"done — {index} file{'s' if index != 1 else ''} written")
+                        f"{how} — {index} file{'s' if index != 1 else ''} written")
                     self._stopping.set()
                 return
 

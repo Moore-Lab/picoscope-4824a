@@ -8,6 +8,21 @@ Newest entries first. Keep entries short and factual; convert relative dates to 
 
 ---
 
+## 2026-11-14 — daq-finish: end a run without dropping the record under way
+
+For the panel's record all (`xsphere_daq/acquire.py`): Lucas stops a recording just after the event it was
+for, and `daq-stop` cancels the capture in progress, which loses exactly those seconds.
+- `DaqSession.finish()` caps the run one file past the current index (`_stop_after`, reset by `start`). The
+  loop checks it before each capture, so the record being captured or written is filed and the run ends
+  "finished — N files written". Called between records, that is at most one more. In the waiting phase of a
+  normal trigger there is no record under way, and one may never come, so it stops.
+- The cap belongs to the run alone: the config's `n_files` is untouched, so the next run keeps its target.
+- `state()` gains `finishing`. Command `daq-finish` (`finish_daq`, POST `/api/daq-finish`): 44 commands now.
+- Tests (`tests/test_daq.py`, 3 new): finish mid-capture files the record, then ends; finish while waiting
+  for a trigger is a stop; finish with no run does nothing.
+
+---
+
 ## 2026-11-02 — DAQ files can carry another instrument's state
 
 For the Thorlabs MC2000B chopper (EXT REF IN from DG822 CH2, REF OUT on input E = `ai4`):
